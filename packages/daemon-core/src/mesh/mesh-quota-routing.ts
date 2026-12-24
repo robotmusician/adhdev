@@ -1,3 +1,4 @@
+import { codexPacingBlock } from '../quota/codex-pacing.js';
 /**
  * Quota-aware routing — the launch GATE and fitness SPREAD bonus that consume
  * the per-provider quota snapshots riding each node's nodeFacts bundle
@@ -419,6 +420,12 @@ export function evaluateProviderQuotaGate(
     target?: ProviderQuotaGateTarget | null,
 ): ProviderQuotaGateBlock | null {
     const entry = quotaEntryFor(node, providerType, context, now);
+    // Fork exception to upstream's fail-open rule for automatic Codex work.
+    if (providerType === 'codex-cli') {
+        const hold = codexPacingBlock(entry?.quota, now,
+            entry ? quotaSnapshotAgeMs(entry.facts, entry.quota, now) : undefined);
+        if (hold) return hold;
+    }
     if (!entry) {
         logAbsentQuotaFailOpen(node, providerType, policy, now, context);
         return null; // never reported → unknown, not blocked

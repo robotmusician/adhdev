@@ -603,7 +603,9 @@ export function readCodexQuotaAccountLineage(overrides: QuotaFetchDeps = {}): Qu
 
 async function fetchCodexQuotaLocalFirst(overrides: QuotaFetchDeps): Promise<ProviderQuota> {
     const local = fetchCodexQuotaFromRollout(overrides);
-    if (local?.status === 'ok') {
+    // Prefer an account refresh over a long-lived local rollout snapshot.
+    const age = resolveDeps(overrides).now() - Number(local?.updatedAt);
+    if (local?.status === 'ok' && age >= 0 && age < 5 * 60_000) {
         return local;
     }
 

@@ -1,3 +1,4 @@
+import { codexPacingBlock } from '../quota/codex-pacing.js';
 /**
  * Assistant review-turn quota gate input (research 2026-10-08 Q7, F5): how
  * much of the assistant CLI's plan is left, as one percentage.
@@ -69,7 +70,9 @@ export function quotaRemainingPct(
 /** The daemon's live quota cache (no fetch). */
 export const liveAssistantQuotaPort: AssistantQuotaPort = {
     remainingPct(cliType, now, model) {
-        return quotaRemainingPct(readQuotaCache()?.[cliType], now, undefined, model);
+        const entry = readQuotaCache()?.[cliType];
+        if (cliType === 'codex-cli' && codexPacingBlock(entry, now)) return null;
+        return quotaRemainingPct(entry, now, undefined, model);
     },
 };
 
