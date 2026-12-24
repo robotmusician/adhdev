@@ -203,6 +203,12 @@ export function resolveQuotaReserveDetailed(raw: unknown, input: ResolveQuotaRes
         ['defaults', config?.defaults],
     ];
     const policy = { ...DEFAULT_QUOTA_RESERVE };
+    // Codex pacing itself holds 15/10/5 points. Keep the fallback floors
+    // from masking a release. Explicit owner overrides still win below.
+    if (input.provider === 'codex-cli') {
+        policy.routingLongMinPercent = 5;
+        policy.assistantReviewMinPercent = 5;
+    }
     const source: ResolvedQuotaReserveWithSources['source'] = {};
     for (const field of QUOTA_RESERVE_POLICY_FIELDS) {
         let hit = false;

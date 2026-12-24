@@ -1,23 +1,29 @@
-# Codex weekly pacing
+# Windows 10 local server and weekly budget
 
-This fork applies a cumulative budget to automated Codex mesh assignments and idle assistant reviews. It implements the pacing idea from [Squad](https://github.com/josemodena/squad/blob/main/docs/reference/configuration.md) independently. No Squad installation is required.
+Use the fork's built daemon, since a global upstream npm install omits this policy. A normal user account is enough. Keep the dashboard on 127.0.0.1. Do not expose it through firewall or router changes.
 
-Each 24-hour period starts relative to the account's weekly reset. New assignments wait at 9%, 18%, 27%, 36%, 45%, 54% and 60% total weekly usage. Personal use counts. Unspent points carry forward until reset. Edit DAILY_POINTS and WEEKLY_CEILING in packages/daemon-core/src/quota/codex-pacing.ts and rebuild to change these limits. Existing machine reserves can impose stricter restrictions.
+## Setup for a local or remote Codex session on the PC
 
-Missing, expired, failed or more than 20-minute-old weekly readings hold new automatic work. A local rollout older than five minutes triggers an account lookup on the next Codex probe. Keep quota tracking on. After reset a current reading is required. Look for codex_quota_unverified or codex_weekly_pacing when diagnosing a wait.
+Check Windows, Git, Node 22.x, npm, and a signed-in Codex CLI (codex login status). If a prerequisite is missing, use the official distribution, prefer user-local installation, and let the user handle sign-in. Keep existing Node versions and personal repositories intact. Use a fresh short checkout path without percent signs. Inspect the checkout before running project scripts. From PowerShell, for a new installation:
 
-This is admission control. Running sessions, simultaneous claims, manual coordinator starts and independent tools can still spend quota. No deductions are reserved for in-flight work. Use one host and one worker initially. Select Codex only in the routing slots if other provider charges are unwanted. Confirm the dashboard matches your account and test a small job before adding more projects.
-
-## Running the fork
-
-Use a persistent workstation or Linux VM with Git, Node 22, npm and a signed-in Codex CLI. Run as an unprivileged user. Use a private tunnel to the local dashboard. Keep credentials out of Git.
-
-```sh
-git clone --recurse-submodules https://github.com/robotmusician/adhdev.git
-cd adhdev
-npm ci
-npm run build
-node packages/daemon-standalone/dist/index.js --no-open
+```powershell
+git clone --recurse-submodules https://github.com/robotmusician/adhdev.git "$HOME\adhdev-local"
+Set-Location "$HOME\adhdev-local"
+node scripts/pc-server.mjs setup
 ```
 
-Use the built fork for the service. Installing the upstream npm package does not include these changes. Configure separate project workspaces and their coordinator in the dashboard. Keep automatic approvals disabled during validation. Only provision a host with access to repositories you intend to manage.
+Setup checks the submodule and login, runs npm ci and npm run build, starts the server in the foreground, then installs a per-user Windows Startup command after an HTTP response. For a remote session, run setup in a separate PowerShell window or use Start-Process node with the argument list scripts/pc-server.mjs,setup and the checkout as working directory. Watch build logs. The daemon must keep running after the installation session ends.
+
+Verify http://127.0.0.1:3847/ in a browser, confirm the owning process and loopback binding, check the Startup file ADHDev-local.cmd and confirm that the dashboard sees Codex and current weekly usage. Do not enable automated work until readings are verified. Use one small test job before onboarding more repositories. Use Codex-only slots to avoid other providers. Never commit credentials.
+
+The server runs while the PC is awake and signed in. Close the server console to stop it. To restart, run node scripts/pc-server.mjs start. To remove sign-in launch, run node scripts/pc-server.mjs disable-login. This does not stop the current session. To restore it use enable-login.
+
+## Account-wide pacing
+
+The gate uses total weekly Codex usage including personal requests, across all projects sharing the account. Each reset-relative day unlocks one seventh of the weekly budget, rounded down to whole percentage points, minus five points held for that day. Yesterday's unused five points become eligible at the next day boundary. The normal cumulative limit is capped at 85%. Future days' budget remains protected separately.
+
+Using America/Denver local time, the limit rises to 90% at 8 pm the evening before the last noon preceding reset, then to 95% at that noon. For a morning reset this uses noon on the preceding date. No rollover until a fresh reading confirms the new window. These releases supersede the normal daily limits.
+
+Missing, invalid, failed or over-20-minute-old weekly samples hold automated Codex mesh assignments and idle assistant reviews. Explicit machine or account overrides can be stricter. Check for codex_quota_unverified or codex_weekly_pacing. This is a start check, not a kill switch. Simultaneous claims, running sessions, manual work and independent tools can overshoot.
+
+The policy independently implements the cumulative pacing idea from [Squad](https://github.com/josemodena/squad/blob/main/docs/reference/configuration.md). See packages/daemon-core/src/quota/codex-pacing.ts.
