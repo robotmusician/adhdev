@@ -152,6 +152,7 @@ export type {
   RepoMeshNodeSchedulingStatus,
   RepoMeshNodeProviderSchedulingStatus,
 } from './repo-mesh-types.js';
+export { adaptiveCodexReasoningEnabled, codexTaskThinkingLevel, codexTaskEffortMatches, readCodexSessionThinkingLevel } from './mesh/codex-task-reasoning.js';
 export {
   DEFAULT_MESH_POLICY,
   // The routing gate's staleness threshold (staleAfterMs default) is the SINGLE

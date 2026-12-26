@@ -15,7 +15,7 @@ import { findLightWorkspaceByPath } from './mesh-light-workspace-store.js';
 import { remoteOwnershipProofSync } from './mesh-remote-ownership.js';
 import { clearClaimDeferralForNode, noteClaimDeferredForNode, noteSessionClaimRefusal, type MeshClaimRefusal } from './mesh-claim-refusal.js';
 import { resolveProviderMaxParallel, resolveSlotMaxParallel, resolveCoordinatorIdlePushPolicy, resolveMeshPolicy } from '../repo-mesh-types.js';
-import { meshNodeIdMatches, normalizeMeshWorkspaceForCompare, meshWorkspacesEquivalent, type MeshNodeIdentified, readText } from '@adhdev/mesh-shared';
+import { meshNodeIdMatches, sessionIdsEquivalent, normalizeMeshWorkspaceForCompare, meshWorkspacesEquivalent, type MeshNodeIdentified, readText } from '@adhdev/mesh-shared';
 import { resolveNodeCapabilitySlots } from './mesh-node-slots.js';
 import { resolveDaemonSiblingNodeIds } from './mesh-daemon-slot-axis.js';
 import { recordLastQuotaRanking, recordLastQuotaRankingOutcome } from './mesh-quota-ranking-records.js';
@@ -40,6 +40,7 @@ import { AUTO_LAUNCH_LEDGER_DEDUP_MAX, clearClaimRefusalState, clearWorktreeBoot
 import { type MeshTaskRoutingDecision } from './mesh-routing-decision.js';
 import { AUTO_LAUNCH_AWAIT_CLAIM_MS } from './mesh-autolaunch-integrity.js';
 import { allowedClassifiedDifficultiesForSession, handleClaimPathDifficultyFloorRefusal, readSessionModel } from './mesh-difficulty-floor.js';
+import { adaptiveCodexReasoningEnabled, codexTaskEffortMatches, readCodexSessionThinkingLevel } from './codex-task-reasoning.js';
 import { isWorkerMcpEnabled, mintWorkerTaskToken } from './worker-mcp-isolation.js';
 import { readSessionWorkerMcpDelivered, resolveDispatchMessage } from './worker-handoff-dispatch.js';
 import { refreshInheritedInputArtifacts } from './mesh-input-artifacts.js';
@@ -282,6 +283,17 @@ function buildClaimOptions(p: {
         ? p.routingDecision.resolvedModel.trim()
         : readSessionModel(p.claimState);
     const allowedTaskDifficulties = allowedClassifiedDifficultiesForSession(node, nodeSlotsForCap, providerType, assignedModel);
+    const adaptiveEffort = adaptiveCodexReasoningEnabled(providerType);
+    const remoteIdle = adaptiveEffort && !p.claimState
+        ? MeshRuntimeStore.getInstance().getRemoteIdleSessions(meshId).find(s => sessionIdsEquivalent(s.sessionId, sessionId))
+        : undefined;
+    const observedEffort = adaptiveEffort ? readCodexSessionThinkingLevel(p.claimState ?? remoteIdle?.metadata) : undefined;
+    // A newly auto-launched remote session may not have local projection yet;
+    // its successful launch request carries the resolved effort. Never infer
+    // the effort of an arbitrary reused/legacy idle session from task metadata.
+    const assignedThinkingLevel = observedEffort ?? (p.routingDecision?.source === 'autoLaunch'
+        ? p.routingDecision.resolvedThinkingLevel : undefined);
+
     const claimingSlot = nodeSlotsForCap.find(s =>
         s.provider?.trim() === providerType && isModelAllowedBySlot(assignedModel, s));
     const slotMaxParallel = claimingSlot
@@ -346,6 +358,7 @@ function buildClaimOptions(p: {
     return {
         capabilityTags: buildMeshNodeCapabilityTags(node, providerType),
         assignedTranscriptProfile,
+        ...(adaptiveEffort && assignedThinkingLevel ? { assignedThinkingLevel } : {}),
         options: {
             physicalContext: {
                 workspace: stageReviewerTaskId ? sessionWorkspace : (lightWorkspaceId && sessionWorkspace) || readText(node?.workspace),
@@ -371,6 +384,7 @@ function buildClaimOptions(p: {
             // cannot all claim the same convergence intent and race push/deploy.
             nodeIsWorktree: node?.isLocalWorktree === true,
             ...(allowedTaskDifficulties ? { allowedTaskDifficulties } : {}),
+            ...(adaptiveEffort ? { taskThinkingLevelMatches: (candidate: MeshWorkQueueEntry) => codexTaskEffortMatches(candidate, assignedThinkingLevel) } : {}),
             ...(assignedTranscriptProfile ? { assignedTranscriptProfile } : {}),
         },
     };
@@ -744,7 +758,10 @@ export function tryAssignQueueTask(
         components,
         ...(coordinatorSessionId ? { sourceCoordinatorSessionId: coordinatorSessionId } : {}),
         ...(coordinatorDaemonId ? { sourceCoordinatorDaemonId: coordinatorDaemonId } : {}),
-        ...(routingDecision ? { routingDecision } : {}),
+        ...(routingDecision || claim.assignedThinkingLevel ? { routingDecision: {
+            ...(routingDecision ?? { source: 'queue' as const }),
+            ...(claim.assignedThinkingLevel ? { resolvedThinkingLevel: claim.assignedThinkingLevel } : {}),
+        } } : {}),
         attemptRef: dispatchAttemptRef,
     };
 

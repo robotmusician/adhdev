@@ -49,6 +49,7 @@ import { selectQuotaBusyFallback } from './mesh-quota-fallback.js';
 import { launchedSessionProvablyGone } from './mesh-pinned-remote-idle.js';
 import { driveExpiredAwaitClaim, autoLaunchAwaitClaimBackoff, claimAfterRemoteAutoLaunch, isAutoLaunchWithinAwaitClaimWindow, __clearAwaitClaimBackoffForTests, __resetAutoLaunchOrphanNotifiedForTests } from './mesh-autolaunch-integrity.js';
 import { launchSideDifficultyFloorMismatch } from './mesh-difficulty-floor.js';
+import { adaptiveCodexReasoningEnabled, codexTaskThinkingLevel } from './codex-task-reasoning.js';
 import { MeshRuntimeStore } from './mesh-runtime-store.js';
 import { evaluateTaskOwnedPathsAdmission } from './mesh-runtime-store-claim.js';
 import { maybeParkSpawnCappedTask } from './mesh-autolaunch-spawn-cap.js';
@@ -678,7 +679,8 @@ export async function resolveAutoLaunchPlan(
     const demotionReason = slotChoice.demotionReason;
     // Resolve against the final slot, including quota-busy provider fallback.
     // Explicit task effort retains precedence; slot/preset effort follows that slot.
-    const effectiveThinkingLevel = resolveLaunchAxis(
+    const effectiveThinkingLevel = adaptiveCodexReasoningEnabled(effectiveProviderType)
+        ? codexTaskThinkingLevel(task) : resolveLaunchAxis(
         task.thinkingLevel, (task as any).thinkingLevelSource,
         slotChoice.slot?.thinkingLevel,
         slotCoversTaskDifficulty(slotChoice.slot, (task as any).difficulty),
@@ -763,6 +765,7 @@ export async function resolveAutoLaunchPlan(
         meshNodeId: nodeId,
         spawnedSessionVisibility: resolveMeshPolicy(mesh?.policy).spawnedSessionVisibility || 'hidden',
         ...(effectiveModel ? { initialModel: effectiveModel } : {}),
+        ...(effectiveThinkingLevel ? { initialThinkingLevel: effectiveThinkingLevel } : {}),
         // Coordinator-dispatched worker: auto-approve unless mesh/node policy
         // opts out (default true). Lands in settingsOverride and beats the
         // global per-provider-type boolean/mode through explicit opposite-key clearing.

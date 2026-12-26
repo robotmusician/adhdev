@@ -206,6 +206,7 @@ export function claimNextTask(
         assignedTranscriptProfile?: MeshWorkQueueEntry['assignedTranscriptProfile'];
         /** Classified task grades this concrete/unknown-model session can safely run. */
         allowedTaskDifficulties?: readonly MeshTaskDifficulty[];
+        taskThinkingLevelMatches?: (candidate: MeshWorkQueueEntry) => boolean;
         /** GIT-GATE: the claiming node's git telemetry verdict (dirty / stale-behind),
          *  resolved by the caller — see MeshRuntimeStore.claimNextQueueTask's own doc. */
         nodeGitGate?: { dirty: boolean; worktreeBranch?: string; nodeId?: string; staleBehind: boolean; behind?: number; maxBehind?: number };

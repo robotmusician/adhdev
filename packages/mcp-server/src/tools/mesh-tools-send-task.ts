@@ -30,6 +30,10 @@ import {
     buildMeshTaskModeViolationError,
     buildNewWorkHeldRefusal,
     resolveMeshPolicy,
+    adaptiveCodexReasoningEnabled,
+    codexTaskThinkingLevel,
+    codexTaskEffortMatches,
+    readCodexSessionThinkingLevel,
 } from '@adhdev/daemon-core';
 import { supportsMeshRelay } from '../transports/mode.js';
 import {
@@ -917,6 +921,22 @@ async function dispatchSendTaskDirect(
 ): Promise<string> {
     const target = await resolveDirectDispatchTarget(ctx, node, route, args, req, explicitTargetSession);
     if (typeof target === 'string') return target;
+    if (adaptiveCodexReasoningEnabled(target.providerType)) {
+        // The direct send path bypasses the claim gate, so demand equivalent
+        // session evidence BEFORE recording a dispatch or interrupting a turn.
+        const targetRecord = explicitTargetSession && readSessionRecordId(explicitTargetSession) === target.sessionId
+            ? explicitTargetSession : target.sessionId
+                ? (await readNodeRuntime(ctx, node)).probe.sessions.find(s => readSessionRecordId(s) === target.sessionId)
+                : undefined;
+        const observed = readCodexSessionThinkingLevel(targetRecord);
+        if (!codexTaskEffortMatches(req, observed)) {
+            return JSON.stringify({ success: false, recoverable: true, dispatched: false,
+                code: 'thinking_level_mismatch', expectedThinkingLevel: codexTaskThinkingLevel(req),
+                observedThinkingLevel: observed ?? null,
+                nextAction: 'Enqueue the task with its actual difficulty so the scheduler can pick or launch an appropriate Codex worker. For a pinned follow-up, preserve its context and explicitly resolve the pin first.',
+            });
+        }
+    }
     // BUSY-SESSION GATE: an explicit target session that is live and busy gets the
     // admission decision — queued_delivery / interrupted_and_queued /
     // interrupt_unsupported / interrupt_failed — BEFORE any attempt is opened and

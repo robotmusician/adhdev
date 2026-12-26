@@ -180,6 +180,7 @@ export function claimNextQueueTask(host: MeshRuntimeStoreClaimHost, meshId: stri
             nodeIsWorktree?: boolean;
             assignedTranscriptProfile?: MeshWorkQueueEntry['assignedTranscriptProfile'];
             allowedTaskDifficulties?: readonly import('@adhdev/mesh-shared').MeshTaskDifficulty[];
+            taskThinkingLevelMatches?: (candidate: MeshWorkQueueEntry) => boolean;
             /** LIGHT-TASK: the light workspace the claiming session was launched into (see light-claim-rule.ts). */
             lightWorkspaceId?: string;
             stageReviewerTaskId?: string;
@@ -594,6 +595,7 @@ export function claimNextQueueTask(host: MeshRuntimeStoreClaimHost, meshId: stri
             // and parallel caps clear), advance to owned_paths_conflict rather than
             // attributing the refusal to the unknown-model slot intersection.
             { reason: 'difficulty_floor_unmet', test: c => difficultyAllows(c) || (!assignedModel && parallelCapsAllow(c) && nodeConflictAllows(c) && !ownedPathsAllows(c)) },
+            { reason: 'thinking_level_mismatch', test: c => !opts?.taskThinkingLevelMatches || opts.taskThinkingLevelMatches(c) },
             { reason: 'parallel_cap_reached', test: parallelCapsAllow },
             { reason: 'node_busy_with_active_assignment', test: nodeConflictAllows },
             { reason: 'owned_paths_conflict', test: ownedPathsAllows },

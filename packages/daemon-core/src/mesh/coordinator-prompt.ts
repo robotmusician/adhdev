@@ -899,8 +899,14 @@ function buildBrainPresetsSection(): string {
         '',
         'Pass `difficulty` on `mesh_enqueue_task` (the default), or on every entry of `mesh_enqueue_batch`. The values (`easy` / `medium` / `difficult` / `freeform`) describe how hard the work is. It is a ROUTING HINT: it is matched against each node\'s capability slots, so a task goes to a slot configured for that difficulty.',
         '',
-        '**The slot decides the model and thinking level — not the difficulty.** `difficulty: "difficult"` does not mean "use opus"; it means "route to a slot that handles difficult work", and that slot\'s own model/thinking is what launches. So classify honestly by how hard the task is, and change what a difficulty RUNS ON by editing the node\'s slots (`mesh_node_slots` action "set"), never by picking a different difficulty. Passing an explicit `model`/`thinkingLevel` still overrides everything for one task.',
+        process.env.ADHDEV_CODEX_ADAPTIVE_REASONING === '1'
+            ? '**The slot decides the model and capacity.** Codex uses task-specific effort; explicit task model selection still overrides the slot under the ordinary rules.'
+            : '**The slot decides the model and thinking level — not the difficulty.** `difficulty: "difficult"` does not mean "use opus"; it means "route to a slot that handles difficult work", and that slot\'s own model/thinking is what launches. So classify honestly by how hard the task is, and change what a difficulty RUNS ON by editing the node\'s slots (`mesh_node_slots` action "set"), never by picking a different difficulty. Passing an explicit `model`/`thinkingLevel` still overrides everything for one task.',
     ];
+
+    if (process.env.ADHDEV_CODEX_ADAPTIVE_REASONING === '1') {
+        lines.push('', 'For Codex workers in this adaptive server, the slot still selects the model and capacity, but each task selects its effort: easy → low (deterministic checks and bounded edits), medium → medium (ordinary implementation and validation), difficult → high (complex design, debugging, or semantic reconciliation), freeform → medium unless explicitly overridden. A deliberate task or configured difficulty-preset thinkingLevel takes precedence. Do not use freeform to avoid classification. Prefer the queue for managed work; direct sends need a verified matching worker. Reuse a worker only when its effort matches; if a pinned worker cannot match, check the hold and re-target safely rather than relaunching the same task repeatedly. Check the recorded resolvedThinkingLevel and launch settings; do not report a provider default as verified. Quota pacing and claims still apply.');
+    }
 
     const configured = MESH_TASK_DIFFICULTIES
         .map(key => [key, brainMap[key]] as const)
@@ -908,7 +914,9 @@ function buildBrainPresetsSection(): string {
 
     if (configured.length) {
         lines.push('');
-        lines.push('This mesh additionally has EXPLICIT difficulty presets configured, which stamp a model/thinking at enqueue time (a difficulty-matched slot still overrides a preset value):');
+        lines.push(process.env.ADHDEV_CODEX_ADAPTIVE_REASONING === '1'
+            ? 'This mesh has explicit difficulty presets; adaptive Codex honors preset effort while the slot controls the model.'
+            : 'This mesh additionally has EXPLICIT difficulty presets configured, which stamp a model/thinking at enqueue time (a difficulty-matched slot still overrides a preset value):');
         lines.push('');
         for (const [key, slot] of configured) {
             const parts = [

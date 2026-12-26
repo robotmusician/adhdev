@@ -74,6 +74,17 @@ function cleanup(meshId: string) {
 describe('A6-SILENT-REFUSAL — every claim gate is individually attributable', () => {
   afterEach(() => { vi.clearAllMocks() })
 
+  it('leaves a mismatched-effort task pending and allows a matching worker to claim', () => {
+    const meshId = `mesh_effort_${randomUUID().slice(0, 8)}`
+    try {
+      const pending = enqueueTask(meshId, 'bounded read', { difficulty: 'easy', taskMode: 'live_debug_readonly' })
+      const refused = claim(meshId, { taskThinkingLevelMatches: () => false })
+      expect(refused.task).toBeNull()
+      expect(refused.refusal.reason).toBe('thinking_level_mismatch')
+      expect(claim(meshId, { taskThinkingLevelMatches: () => true }).task?.id).toBe(pending.id)
+    } finally { cleanup(meshId) }
+  })
+
   it('an empty queue reports no_pending_candidates (the ordinary idle case, not a gate)', () => {
     const meshId = `mesh_refuse_empty_${randomUUID().slice(0, 8)}`
     try {

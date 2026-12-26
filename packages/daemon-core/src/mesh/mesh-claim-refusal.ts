@@ -57,6 +57,8 @@ export type MeshClaimRefusalReason =
     | 'review_input_busy'
     /** The claiming session's slot/model does not clear the task's difficulty floor. */
     | 'difficulty_floor_unmet'
+    /** Codex's observed or newly launched effort does not match the queued task. */
+    | 'thinking_level_mismatch'
     /** The (daemon, provider) or per-slot maxParallel cap is already consumed. */
     | 'parallel_cap_reached'
     /** The claiming session's provider is under the machine quota reserve (or at its own limit) and no
@@ -269,7 +271,7 @@ interface RecentSessionClaimRefusal {
  * mirror (provider tags, difficulty floor) or describe the task/node rather than the session
  * (a dirty node or an owned-paths conflict would refuse a freshly launched session too).
  */
-export const SPAWN_GATE_RELEASING_CLAIM_REFUSALS: ReadonlySet<MeshClaimRefusalReason> = new Set(['parallel_cap_reached', 'quota_reserve']);
+export const SPAWN_GATE_RELEASING_CLAIM_REFUSALS: ReadonlySet<MeshClaimRefusalReason> = new Set(['parallel_cap_reached', 'quota_reserve', 'thinking_level_mismatch']);
 
 /**
  * How long a recorded refusal is trusted. The idle drain re-runs the claim every ~4s, so a

@@ -46,7 +46,7 @@ if (command === 'setup') {
     run('npm', ['run','build']);
 }
 if (!existsSync(entry) || !existsSync('packages/web-standalone/dist/index.html')) fail('Run setup to build this checkout first.');
-const child = spawn(process.execPath, [entry,'--host',host,'--port',String(port),'--no-open'], { stdio:'inherit' });
+const child = spawn(process.execPath, [entry,'--host',host,'--port',String(port),'--no-open'], { stdio:'inherit', env: { ...process.env, ADHDEV_CODEX_ADAPTIVE_REASONING: process.env.ADHDEV_CODEX_ADAPTIVE_REASONING ?? '1' } });
 child.once('error', e => fail(e.message));
 child.once('exit', (code,signal) => process.exit(code ?? (signal ? 1 : 0)));
 for (const sig of ['SIGINT','SIGTERM']) process.on(sig, () => child.kill(sig));

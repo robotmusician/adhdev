@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createSessionLifecycleBus } from '../../src/sessions/lifecycle-bus.js'
 import type { BusEvent, EventOf } from '../../src/sessions/lifecycle-events.js'
 import { SessionRegistry, type SessionRuntimeTarget } from '../../src/sessions/registry.js'
@@ -256,6 +256,16 @@ describe('SessionRegistry launch record', () => {
 })
 
 describe('coordinatorMcpSessionArgs', () => {
+  it('forwards the adaptive-effort opt-in by name to the coordinator MCP child', async () => {
+    vi.stubEnv('ADHDEV_CODEX_ADAPTIVE_REASONING', '1')
+    try {
+      const { coordinatorMcpSessionArgs, withSessionAnchorEnv } = await import('../../src/commands/cli-manager-launch.js')
+      const settings = { meshCoordinatorFor: 'm1' }
+      expect(coordinatorMcpSessionArgs('codex-cli', 'mesh', settings, [])?.join(' ')).toContain('ADHDEV_CODEX_ADAPTIVE_REASONING')
+      expect(withSessionAnchorEnv({ settingsOverride: settings }, 'k1')?.extraEnv?.ADHDEV_CODEX_ADAPTIVE_REASONING).toBe('1')
+    } finally { vi.unstubAllEnvs() }
+  })
+
   it('forwards the session id and credential by name to a codex coordinator MCP server only', async () => {
     const { coordinatorMcpSessionArgs: args } = await import('../../src/commands/cli-manager-launch.js')
     const coordinator = { meshCoordinatorFor: 'm1' }

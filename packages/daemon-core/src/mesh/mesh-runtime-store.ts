@@ -760,6 +760,7 @@ export class MeshRuntimeStore {
             nodeIsWorktree?: boolean;
             assignedTranscriptProfile?: MeshWorkQueueEntry['assignedTranscriptProfile'];
             allowedTaskDifficulties?: readonly import('@adhdev/mesh-shared').MeshTaskDifficulty[];
+            taskThinkingLevelMatches?: (candidate: MeshWorkQueueEntry) => boolean;
             /**
              * GIT-GATE (owner-requested follow-up to H1): the claiming node's git
              * telemetry verdict, resolved by the CALLER (mesh-queue-assignment.ts

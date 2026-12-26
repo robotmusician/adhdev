@@ -43,6 +43,7 @@ import { sessionClaimRefusalReleasesSpawnGate } from './mesh-claim-refusal.js';
 import { nodeHasActiveAssignment } from './mesh-scheduling-fitness.js';
 import { resolveNodeCapabilitySlots } from './mesh-node-slots.js';
 import { allowedClassifiedDifficultiesForSession, readSessionModel, taskMeetsSessionDifficultyFloor } from './mesh-difficulty-floor.js';
+import { adaptiveCodexReasoningEnabled, codexTaskEffortMatches, readCodexSessionThinkingLevel } from './codex-task-reasoning.js';
 
 export function normalizeProviderPriority(policy: unknown): string[] {
     const raw = policy && typeof policy === 'object' && !Array.isArray(policy)
@@ -411,6 +412,7 @@ export function nodeHasLiveSessionPendingClaim(components: DaemonComponents, mes
         if (reviewExcludedProvider && sessionProviderType === reviewExcludedProvider) return false;
         const allowance = allowedClassifiedDifficultiesForSession(node, resolveNodeCapabilitySlots(node, meshId), sessionProviderType, readSessionModel(state));
         if (!taskMeetsSessionDifficultyFloor(task, allowance)) return false;
+        if (adaptiveCodexReasoningEnabled(sessionProviderType) && !codexTaskEffortMatches(task, readCodexSessionThinkingLevel(state))) return false;
         // ORPHAN-SPAWN-DEADLOCK (mission 1b2f2bb6): propagate the claim path's refusal. A
         // session the idle drain just refused with `parallel_cap_reached` cannot claim this
         // (or any) task until its provider's cap frees, so it is not a pending claimer. Without

@@ -96,6 +96,12 @@ function setMesh(meshId: string, extra: Record<string, unknown> = {}) {
       repoRoot: '/home/peer/.adhdev-preview/worktrees/adhdev-cloud-mesh/verify-remote-enqueue-rc43',
       isLocalWorktree: true,
       policy: { providerPriority: ['codex-cli'] },
+      // A fresh fictional sample exercises the real fork pacing gate without calling Codex.
+      nodeFacts: { schemaVersion: 1, reportedAt: Date.now(), quota: { 'codex-cli': {
+        provider: 'codex-cli', status: 'ok', updatedAt: Date.now(),
+        weekly: { usedPercent: 0, windowMinutes: 10080, resetsAt: Date.now() + 6 * 86400000 },
+        session: { usedPercent: 0, windowMinutes: 300, resetsAt: Date.now() + 5 * 3600000 },
+      } } },
       ...extra,
     }],
   })
@@ -191,6 +197,19 @@ describe('mesh auto-launch forwards launch provenance to launch_cli (Phase E)', 
     } finally {
       cleanup(meshId)
     }
+  })
+
+  it.each([['easy', 'low'], ['medium', 'medium'], ['difficult', 'high']] as const)('adaptive Codex launch uses %s → %s independently of the slot effort', async (difficulty, thinkingLevel) => {
+    vi.stubEnv('ADHDEV_CODEX_ADAPTIVE_REASONING', '1')
+    const meshId = `mesh_adaptive_${randomUUID().slice(0, 8)}`
+    try {
+      setMesh(meshId, { policy: { slots: [{ provider: 'codex-cli', model: 'gpt-5.3-codex', difficulty: ['easy', 'medium', 'difficult'], thinkingLevel: 'high', maxParallel: 2 }] } })
+      const components = createComponents()
+      enqueueTask(meshId, 'adaptive reasoning test', { targetNodeId: NODE_ID, taskMode: 'code_change', difficulty })
+      await triggerMeshQueue(components, meshId)
+      const launch = components.dispatchMeshCommand.mock.calls.find((c: unknown[]) => c[1] === 'launch_cli')
+      expect(launch?.[2]).toMatchObject({ initialThinkingLevel: thinkingLevel })
+    } finally { vi.unstubAllEnvs(); cleanup(meshId) }
   })
 
   pending('no model at all → no modelSource claimed (the daemon resolves provider_default itself)', async () => {

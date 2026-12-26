@@ -169,7 +169,7 @@ function withCoordinatorMcpSessionArgs(plan: SessionStartPlan, cliArgs: string[]
 export function coordinatorMcpSessionArgs(providerType: string, serverName: string | undefined, settings: Record<string, unknown> | undefined, cliArgs: string[] | undefined): string[] | undefined {
     const coordinatorMeshId = settings?.meshCoordinatorFor;
     if (providerType !== 'codex-cli' || !serverName || typeof coordinatorMeshId !== 'string' || !coordinatorMeshId.trim()) return cliArgs;
-    const forwarded = JSON.stringify(['ADHDEV_COORDINATOR_SESSION_ID', ADHDEV_MCP_SESSION_CREDENTIAL_ENV]);
+    const forwarded = JSON.stringify(['ADHDEV_COORDINATOR_SESSION_ID', ADHDEV_MCP_SESSION_CREDENTIAL_ENV, ...(process.env.ADHDEV_CODEX_ADAPTIVE_REASONING === '1' ? ['ADHDEV_CODEX_ADAPTIVE_REASONING'] : [])]);
     return [...(cliArgs ?? []), '-c', `mcp_servers.${serverName}.env_vars=${forwarded}`];
 }
 
@@ -190,7 +190,7 @@ export function withSessionAnchorEnv(options: CliStartOptions | undefined, key: 
     let next = options;
     const coordinatorMeshId = settings?.meshCoordinatorFor;
     if (typeof coordinatorMeshId === 'string' && coordinatorMeshId.trim()) {
-        next = { ...next, extraEnv: { ...(next?.extraEnv || {}), ADHDEV_COORDINATOR_SESSION_ID: key } };
+        next = { ...next, extraEnv: { ...(next?.extraEnv || {}), ADHDEV_COORDINATOR_SESSION_ID: key, ...(process.env.ADHDEV_CODEX_ADAPTIVE_REASONING === '1' ? { ADHDEV_CODEX_ADAPTIVE_REASONING: '1' } : {}) } };
     }
     if (settings?.assistant === true) {
         next = { ...next, extraEnv: { ...(next?.extraEnv || {}), [ASSISTANT_SESSION_ID_ENV]: key } };

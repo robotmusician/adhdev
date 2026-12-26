@@ -50,10 +50,13 @@ function createRemoteCtx(meshId: string, opts: {
     interruptSupported?: boolean;
     interruptSucceeds?: boolean;
     sendChatThrows?: string;
+    providerType?: string;
+    thinkingLevel?: string;
 }) {
     const session = {
         id: SESSION,
-        providerType: 'claude-cli',
+        providerType: opts.providerType ?? 'claude-cli',
+        ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
         status: opts.status,
         settings: { meshNodeFor: meshId, meshNodeId: NODE, meshCoordinatorDaemonId: COORDINATOR, launchedByCoordinator: true },
     };
@@ -63,7 +66,12 @@ function createRemoteCtx(meshId: string, opts: {
         nodes: [{
             id: NODE, workspace: '/tmp/remote-repo', repoRoot: '/tmp/remote-repo',
             daemonId: REMOTE, machineId: 'machine-remote', userOverrides: {},
-            policy: { providerPriority: ['claude-cli'] }, sessions: [session],
+            policy: { providerPriority: [opts.providerType ?? 'claude-cli'] }, sessions: [session],
+            nodeFacts: { schemaVersion: 1, reportedAt: Date.now(), quota: { 'codex-cli': {
+                provider: 'codex-cli', status: 'ok', updatedAt: Date.now(),
+                weekly: { usedPercent: 0, windowMinutes: 10080, resetsAt: Date.now() + 6 * 86400000 },
+                session: { usedPercent: 0, windowMinutes: 300, resetsAt: Date.now() + 5 * 3600000 },
+            } } },
         }],
     };
     const transport = new IpcTransport() as any;
@@ -117,6 +125,28 @@ async function send(ctx: any, extra: Record<string, unknown> = {}) {
         node_id: NODE, session_id: SESSION, message: 'second task body', difficulty: 'medium', ...extra,
     } as any));
 }
+
+test('adaptive Codex direct dispatch refuses an effort mismatch before sending or interrupting', async () => {
+    const meshId = `mesh-adaptive-direct-${randomUUID().slice(0, 8)}`;
+    const prior = process.env.ADHDEV_CODEX_ADAPTIVE_REASONING;
+    process.env.ADHDEV_CODEX_ADAPTIVE_REASONING = '1';
+    cleanupMesh(meshId);
+    const h = createRemoteCtx(meshId, { status: 'generating', providerType: 'codex-cli', thinkingLevel: 'low', interruptSupported: true });
+    try {
+        await withLedger(async () => {
+            const res = await send(h.ctx, { difficulty: 'difficult', delivery_mode: 'interrupt' });
+            assert.equal(res.code, 'thinking_level_mismatch', JSON.stringify(res));
+            assert.equal(res.expectedThinkingLevel, 'high');
+            assert.equal(res.observedThinkingLevel, 'low');
+            assert.equal(h.sendChats().length, 0);
+            assert.equal(h.remoteCommands.filter(c => c.args.action === 'interrupt_turn').length, 0);
+            assert.equal(getQueue(meshId).length, 0);
+        });
+    } finally {
+        if (prior === undefined) delete process.env.ADHDEV_CODEX_ADAPTIVE_REASONING; else process.env.ADHDEV_CODEX_ADAPTIVE_REASONING = prior;
+        cleanupMesh(meshId);
+    }
+});
 
 test('remote BUSY session (when_idle) → queued_delivery; body NOT sent over P2P; no dispatch_accepted attempt', async () => {
     const meshId = `mesh-remote-busy-${randomUUID().slice(0, 8)}`;
