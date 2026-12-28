@@ -47,6 +47,7 @@ import {
     type QuotaMetadata,
     type QuotaWindow,
 } from '../types.js';
+import { codexPacingBlock } from '../codex-pacing.js';
 import { assignWindows } from './codex-windows.js';
 import { codexRolloutMissingFailure, fetchCodexQuotaFromRollout } from './codex-rollout.js';
 import type { QuotaChildProcess, QuotaFetchDeps } from './deps.js';
@@ -611,7 +612,7 @@ async function fetchCodexQuotaLocalFirst(overrides: QuotaFetchDeps): Promise<Pro
 
     const remote = await fetchCodexQuotaFromAppServer(overrides);
     if (remote.status === 'ok') {
-        return remote;
+        return reconcileCodexWeeklySources(local, remote, resolveDeps(overrides).now());
     }
 
     // Neither is current. Prefer the stale-but-real local reading, and say so
@@ -632,4 +633,44 @@ async function fetchCodexQuotaLocalFirst(overrides: QuotaFetchDeps): Promise<Pro
     // the plainer statement of what is going on.
     const deps = resolveDeps(overrides);
     return remote.metadata?.failureKind === 'network' ? codexRolloutMissingFailure(deps.env) : remote;
+}
+
+/**
+ * A direct account refresh may report a different reset and less usage while a
+ * recent rollout still reports an overlapping weekly window. Neither source
+ * identifies the historical rollout account. Do not label its usage as part
+ * of the current account, synthesize a window, or let an unexplained drop
+ * authorize automated starts. The fresh response remains visible but is not
+ * usable for routing until the discrepancy resolves or the independent rollout
+ * ages out of the EXISTING 20-minute trust window. A genuine rollover (the old
+ * window no longer contains now) or a fresh non-decreasing reading proceeds.
+ */
+export function reconcileCodexWeeklySources(
+    local: ProviderQuota | null, remote: ProviderQuota, now: number,
+): ProviderQuota {
+    if (!local || local.status !== 'ok' || remote.status !== 'ok'
+        || local.weekly?.windowMinutes !== WEEKLY_WINDOW_MINUTES
+        || remote.weekly?.windowMinutes !== WEEKLY_WINDOW_MINUTES
+        || codexPacingBlock(local, now)?.reason === 'codex_quota_unverified'
+        || codexPacingBlock(remote, now)?.reason === 'codex_quota_unverified'
+        || remote.weekly.usedPercent >= local.weekly.usedPercent) return remote;
+
+    // The validity checks above require both weekly windows to contain now:
+    // they necessarily overlap. Distinguish a profile change from an apparent
+    // same-plan correction without claiming the old account's identity.
+    const localPlan = local.metadata?.planType;
+    const remotePlan = remote.metadata?.planType;
+    const profile = !localPlan || !remotePlan ? 'plan continuity unknown'
+        : localPlan === remotePlan ? 'plan matches; historical account unverified'
+            : 'plan differs; historical account unverified';
+    return {
+        ...remote,
+        status: 'error',
+        error: 'Conflicting recent Codex weekly readings: local rollout '
+            + local.weekly.usedPercent + '% (reset ' + new Date(local.weekly.resetsAt!).toISOString()
+            + ') versus app-server ' + remote.weekly.usedPercent + '% (reset '
+            + new Date(remote.weekly.resetsAt!).toISOString() + '); ' + profile
+            + '. Automatic starts held while the overlapping readings disagree; refresh after the rollout expires.',
+        metadata: { ...remote.metadata, failureKind: 'no-data' },
+    };
 }

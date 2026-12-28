@@ -167,7 +167,9 @@ describe('codex-cli lineage (id_token iss+sub + account_id)', () => {
         write(auth('fixture-user-a', 'r1'));
         const dir = join(root, 'codex', 'sessions', '2026', '08', '20');
         writeJson(join(dir, 'rollout-2026-08-20T05-31-00-aaa.jsonl'), JSON.stringify({
-            timestamp: '2026-08-20T05:31:25.185Z', type: 'event_msg',
+            // Within local-first's five-minute trust threshold; this test must
+            // not fall through to the intentionally forbidden app-server spawn.
+            timestamp: '2026-08-20T05:58:25.185Z', type: 'event_msg',
             payload: { type: 'token_count', rate_limits: { primary: { used_percent: 2, window_minutes: 10080, resets_at: 1787796696 }, secondary: null } },
         }) + '\n');
         const quota = await fetchCodexQuota({ env, now: () => Date.parse('2026-08-20T06:00:00.000Z'), spawn: forbiddenSpawn });
