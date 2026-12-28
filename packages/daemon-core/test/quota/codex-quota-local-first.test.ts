@@ -66,7 +66,7 @@ function writeReading(isoTimestamp: string, usedPercent: number): void {
 
 describe('local-first ordering', () => {
     it('answers from the rollout log without spawning anything', async () => {
-        writeReading('2026-08-20T05:31:25.185Z', 2);
+        writeReading(new Date(NOW - 299_999).toISOString(), 2);
 
         const quota = await fetchCodexQuota({ env, now: () => NOW, spawn: forbiddenSpawn });
 
@@ -74,6 +74,16 @@ describe('local-first ordering', () => {
         expect(quota.weekly?.usedPercent).toBe(2);
         expect(quota.metadata?.source).toBe('rollout');
         expect(spawnCalls).toBe(0);
+    });
+
+    it('keeps the usage visible but holds dispatch if a five-minute-old sample cannot refresh', async () => {
+        writeReading(new Date(NOW - 300_000).toISOString(), 2);
+        const quota = await fetchCodexQuota({ env, now: () => NOW, spawn: forbiddenSpawn });
+        expect(spawnCalls).toBe(1);
+        expect(quota.weekly?.usedPercent).toBe(2);
+        expect(quota.updatedAt).toBe(NOW - 300_000);
+        expect(quota.status).toBe('error');
+        expect(quota.metadata?.lastGoodWindows).toBe(true);
     });
 
     it('falls back to the app-server when there is no local reading', async () => {

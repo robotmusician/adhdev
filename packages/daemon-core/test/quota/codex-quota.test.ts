@@ -198,13 +198,13 @@ describe('fetchCodexQuota', () => {
         expect(quota.weekly).toEqual({ usedPercent: 8, windowMinutes: 10080, resetsAt: null });
     });
 
-    it('spawns codex with the read-only, untrusted sandbox flags', async () => {
+    it('spawns codex with the read-only sandbox and no approval prompts', async () => {
         const { promise, spawnCalls } = runFetch({ respond: respondOk(PLUS_ACCOUNT_RESULT) });
         await promise;
 
         expect(spawnCalls).toHaveLength(1);
         expect(spawnCalls[0]?.command).toBe('codex');
-        expect(spawnCalls[0]?.args).toEqual(['-s', 'read-only', '-a', 'untrusted', 'app-server']);
+        expect(spawnCalls[0]?.args).toEqual(['-s', 'read-only', '-a', 'never', 'app-server']);
     });
 
     it('initializes before requesting rate limits, and sends no params for the read', async () => {

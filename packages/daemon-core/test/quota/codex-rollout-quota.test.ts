@@ -339,15 +339,15 @@ describe('stale rollout reading -> mesh routing gate (end to end)', () => {
         // Usage within a window only grows, so a 9h-old "100% used" is a lower
         // bound on now - the safe direction for a gate to act on.
         expect(evaluateProviderQuotaGate(withReserve80(nodeWith(quota)), 'codex-cli', null, NOW))
-            .toMatchObject({ reason: 'provider_quota_weekly_low', window: 'weekly', remainingPercent: 0 });
+            .toMatchObject({ reason: 'codex_quota_unverified', window: 'unknown', remainingPercent: 0 });
     });
 
-    it('leaves a Codex with real headroom selectable - the threshold decides', () => {
+    it('holds a stale reading even when it showed headroom', () => {
         const quota = staleReadingAt(30);
         expect(quota?.metadata?.lastGoodWindows).toBe(true);
 
-        // The reverse regression: provenance makes the windows readable, it
-        // must not turn every stale snapshot into a block.
-        expect(evaluateProviderQuotaGate(nodeWith(quota), 'codex-cli', null, NOW)).toBeNull();
+        // The fork requires current account usage before automated work.
+        expect(evaluateProviderQuotaGate(nodeWith(quota), 'codex-cli', null, NOW))
+            .toMatchObject({ reason: 'codex_quota_unverified', window: 'unknown' });
     });
 });

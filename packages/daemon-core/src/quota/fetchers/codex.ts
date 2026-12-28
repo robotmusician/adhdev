@@ -20,7 +20,7 @@
  *
  * Transport: `codex app-server` speaks line-delimited JSON-RPC 2.0 over stdio.
  * We `initialize`, call `account/rateLimits/read` (which takes no params), and
- * exit. The child is spawned with `-s read-only -a untrusted` so that even if
+ * exit. The child is spawned with `-s read-only -a never` so that even if
  * the binary were induced to do something other than answer, it has neither
  * write access nor approval to act, and it is always terminated — see
  * `finish()` — including on the timeout path.
@@ -322,7 +322,7 @@ export async function fetchCodexQuotaFromAppServer(overrides: QuotaFetchDeps = {
         try {
             child = deps.spawn(
                 codexCommand(deps.env),
-                ['-s', 'read-only', '-a', 'untrusted', 'app-server'],
+                ['-s', 'read-only', '-a', 'never', 'app-server'],
                 { env: deps.env },
             );
         } catch (err) {
@@ -617,6 +617,11 @@ async function fetchCodexQuotaLocalFirst(overrides: QuotaFetchDeps): Promise<Pro
     // Neither is current. Prefer the stale-but-real local reading, and say so
     // in its own words — `local` already carries the honest "(Nh old)" text and
     // its true `updatedAt`, so nothing here restates it as fresh.
+    if (local?.status === 'ok') {
+        // Keep the last measurement visible, but a failed account refresh must hold work.
+        return { ...local, status: 'error', error: remote.error ?? 'Account refresh failed',
+            metadata: { ...local.metadata, lastGoodWindows: true, failureKind: remote.metadata?.failureKind ?? 'network' } };
+    }
     if (local !== null) {
         return local;
     }
