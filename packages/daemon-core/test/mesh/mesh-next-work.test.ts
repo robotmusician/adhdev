@@ -13,7 +13,8 @@ const evidence: MissionItemRecord = {
     refs: [{ kind: 'task', value: 'task' }, { kind: 'artifact', value: 'trace-1' }],
     createdAt: new Date(101).toISOString(), updatedAt: '',
 };
-const input = { task, terminalAt: 100, reason: 'worker_reported', items: [evidence], maxRetries: 3 };
+const input = { task, terminalAt: 100, reason: 'worker_reported', items: [evidence], maxRetries: 3,
+    verifiedFailure: { attemptNo: 0, hasNewArtifact: (id: string) => id === 'trace-1' } };
 
 describe('durable next work', () => {
     it.each([
@@ -41,7 +42,9 @@ describe('durable next work', () => {
         const first = decideNextWork(input);
         if (first.kind !== 'recommend') throw new Error('expected recommendation');
         expect(first.effort).toBe('medium');
-        expect(decideNextWork({ ...input, previous: first.marker })).toEqual({ kind: 'repeat' });
+        expect(decideNextWork({ ...input, spent: new Set(first.edges) })).toEqual({ kind: 'repeat' });
+        expect(decideNextWork({ ...input, verifiedFailure: undefined })).toEqual({ kind: 'stop' });
+        expect(decideNextWork({ ...input, verifiedFailure: { ...input.verifiedFailure, attemptNo: 1 } })).toEqual({ kind: 'exhausted' });
         expect(decideNextWork({ ...input, task: { ...task, thinkingLevel: 'medium' } })).toMatchObject({ effort: 'high' });
         expect(decideNextWork({ ...input, task: { ...task, requeueCount: 1 } })).toEqual({ kind: 'exhausted' });
         expect(decideNextWork({ ...input, maxRetries: 0 })).toEqual({ kind: 'exhausted' });
@@ -60,6 +63,6 @@ describe('durable next work', () => {
         const result = decideNextWork({ ...completed, items });
         if (result.kind !== 'discover') throw new Error('expected discovery');
         expect(result.itemIds).toHaveLength(12);
-        expect(decideNextWork({ ...completed, items: items.reverse(), previous: result.marker })).toEqual({ kind: 'repeat' });
+        expect(decideNextWork({ ...completed, items: items.reverse(), spent: new Set(result.edges) })).toEqual({ kind: 'repeat' });
     });
 });

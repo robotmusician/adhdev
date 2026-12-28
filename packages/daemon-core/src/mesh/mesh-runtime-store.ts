@@ -1125,7 +1125,10 @@ export class MeshRuntimeStore {
 
     /** Clear the idle-reminder marker for a mesh — mesh deletion / test cleanup. */
     clearIdleReminderState(meshId: string): void {
-        this.db.prepare('DELETE FROM mesh_idle_reminder WHERE mesh_id = ?').run(meshId);
+        this.transaction(() => {
+            this.db.prepare('DELETE FROM mesh_idle_reservations WHERE mesh_id = ?').run(meshId);
+            this.db.prepare('DELETE FROM mesh_idle_reminder WHERE mesh_id = ?').run(meshId);
+        });
         this.idleReminderWrittenHere.delete(meshId);
     }
 

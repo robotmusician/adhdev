@@ -92,9 +92,8 @@ import { isCarryOverMissionRecord } from '@adhdev/mesh-shared';
 import { getMeshMissions, type MeshMissionRecord } from './mesh-missions.js';
 import { getQueue, getActiveDirectDispatches, getQueueEntryById } from './mesh-work-queue.js';
 import type { MissionItemRecord } from './mesh-mission-items-store.js';
-import { readActiveWorkRecords, readRefineJobRecords, readTurnTerminalViews } from './mesh-local-records.js';
-import { decideNextWork } from './mesh-next-work.js';
-import { isWeakCompletionEvidence } from './mesh-events-utils.js';
+import { readActiveWorkRecords, readRefineJobRecords } from './mesh-local-records.js';
+import { reserveNextWork } from './mesh-next-work.js';
 import { buildMeshActiveWork } from './mesh-active-work.js';
 import type { MeshActiveWorkLedgerSnapshot } from './mesh-active-work.js';
 import { buildMeshAsyncRefineJobs, summarizeMeshAsyncRefineJobs } from './mesh-refine-status.js';
@@ -467,34 +466,17 @@ export async function maybeInjectIdleActiveMissionReminder(
         if (activeRefineJobs.length > 0) return false;
 
         const store = MeshRuntimeStore.getInstance();
-        const last = store.getIdleReminderState(meshId);
         const durable = process.env.ADHDEV_MESH_NEXT_WORK === '1';
         let hash: string;
         let message: string;
         if (durable) {
-            // Use only the latest committed turn. Never reach past a newer hold or cancellation.
-            const [terminal] = readTurnTerminalViews(meshId, { tail: 1 });
-            if (!terminal?.taskId || isWeakCompletionEvidence(terminal.payload)) return false;
-            const task = getQueueEntryById(meshId, terminal.taskId);
-            if (!task?.missionId || !activeMissions.some(m => m.id === task.missionId)
-                || task.origin === 'stage' || task.status !== terminal.payload?.outcome
-                || (task.attemptId && task.attemptId !== terminal.payload?.attemptId)) return false;
-            const decision = decideNextWork({
-                task, terminalAt: Date.parse(terminal.timestamp),
-                reason: String((terminal.payload.detail as { code?: string } | undefined)?.code ?? terminal.payload.reason ?? ''),
-                items: store.missionItems().listItems(meshId, task.missionId, { states: ['open'] }),
-                maxRetries: policy?.maxTaskRetries ?? 1, previous: last?.missionSetHash,
-            });
-            if (decision.kind !== 'discover' && decision.kind !== 'recommend') return false;
-            hash = decision.marker;
-            message = `[System] Mission ${task.missionId}. ` + (decision.kind === 'discover'
-                ? `Review only recorded remaining items ${decision.itemIds.join(', ')} for eligible next work. `
-                : `Review evidence ${decision.evidenceId} for task ${task.id}. Consider ${decision.effort} effort only if the new approach is safe and untried. `)
-                + 'Do not invent tasks, dispatch, clone, or launch. Respect approvals, checkpoints, ownership and quota gates.';
-            // Reserve before yielding to submit. An uncertain send or crash spends this one
-            // opportunity; a later idle edge must not purchase the same turn again.
-            store.setIdleReminderState(meshId, { emittedAt: now, missionSetHash: hash });
+            const reservation = reserveNextWork(store, meshId, activeMissions.map(m => m.id),
+                coordinator.sessionId, policy?.maxTaskRetries ?? 1, now);
+            if (!reservation) return false;
+            hash = reservation.marker;
+            message = reservation.message;
         } else {
+            const last = store.getIdleReminderState(meshId);
             const unattended = collectUnattendedItems(meshId, activeMissions, now);
             hash = reminderSetHash(activeMissions, unattended);
             if (!shouldFireIdleReminder(last, hash, now)) return false;

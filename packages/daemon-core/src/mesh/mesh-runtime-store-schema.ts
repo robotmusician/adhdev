@@ -187,6 +187,14 @@ export function migrate(self: MeshRuntimeStore): void {
             emitted_at INTEGER NOT NULL,
             set_hash TEXT NOT NULL
         );
+        -- Never evict a spent edge to make room for another reminder.
+        CREATE TABLE IF NOT EXISTS mesh_idle_reservations (
+            mesh_id TEXT NOT NULL,
+            mission_id TEXT NOT NULL,
+            edge TEXT NOT NULL,
+            reserved_at INTEGER NOT NULL,
+            PRIMARY KEY (mesh_id, mission_id, edge)
+        ) WITHOUT ROWID;
 
         CREATE TABLE IF NOT EXISTS mesh_scheduler_cursor (
             mesh_id TEXT PRIMARY KEY,

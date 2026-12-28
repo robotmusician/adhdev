@@ -34,6 +34,8 @@ import {
 } from '../../src/mesh/mesh-idle-reminder.js';
 import { upsertMeshMission } from '../../src/mesh/mesh-missions.js';
 import { enqueueTask } from '../../src/mesh/mesh-work-queue.js';
+import { MAX_IDLE_RESERVATIONS_PER_MESH } from '../../src/mesh/mesh-next-work.js';
+import type { MeshWorkQueueEntry } from '../../src/mesh/mesh-work-queue-types.js';
 import { MeshRuntimeStore } from '../../src/mesh/mesh-runtime-store.js';
 import { __clearLocalRecordsForTests, readLocalRecordsByKind } from '../../src/mesh/mesh-local-records.js';
 import { seedLocalRecord } from '../helpers/local-records.js';
@@ -136,6 +138,188 @@ describe('mesh idle-active-mission reminder', () => {
         expect(refused.calls).toHaveLength(1);
         MeshRuntimeStore.resetForTests();
         expect(await idle(2_700_000)).toBe(false);
+    });
+
+    describe('reserved coordinator advice', () => {
+        beforeEach(() => { vi.stubEnv('ADHDEV_MESH_NEXT_WORK', '1'); });
+        const store = () => MeshRuntimeStore.getInstance();
+        const makeMission = (title: string) => upsertMeshMission(meshId, { title, goal: 'UNTRUSTED' }).id;
+        function addItem(missionId: string, id: string, kind: 'decision' | 'remaining' = 'remaining') {
+            store().missionItems().insertItem({ meshId, missionId, id, kind, state: 'open', refs: [], text: 'UNTRUSTED' });
+        }
+        function finish(missionId: string, at: number, patch: Partial<MeshWorkQueueEntry> = {}) {
+            const task: MeshWorkQueueEntry = {
+                id: randomUUID(), attemptId: randomUUID(), meshId, missionId, status: 'completed', message: 'UNTRUSTED',
+                createdAt: new Date(1).toISOString(), updatedAt: new Date(at).toISOString(), ...patch,
+            };
+            store().insertQueueEntry(task);
+            store().db.prepare(`INSERT INTO turn_attempts
+                (attempt_id,scope,mesh_id,task_id,session_id,owner_daemon_id,state,terminal_outcome,terminal_at,
+                 accepted_at,created_at,updated_at,terminal_reason,terminal_strength)
+                VALUES (?, 'mesh_queue', ?, ?, 'worker', 'local', ?, ?, ?, 1, 1, ?, 'worker_reported', 'tool_report')`)
+                .run(task.attemptId, meshId, task.id, task.status, task.status, at, at);
+            return task;
+        }
+
+        it('scans past spent missions, suppresses A-B-A across restart and separates completion from new item IDs', async () => {
+            const a = makeMission('A'), b = makeMission('B');
+            const coord = makeCoordinator();
+            const idle = () => maybeInjectIdleActiveMissionReminder(meshId, coord.instance, undefined);
+            addItem(a, 'known-a');
+            addItem(b, 'known-b');
+            finish(a, 20);
+            expect(await idle()).toBe(true);
+            finish(b, 30);
+            expect(await idle()).toBe(true);
+            MeshRuntimeStore.resetForTests();
+            expect(await idle()).toBe(false);
+            const items = store().missionItems();
+            items.updateItem(meshId, 'known-a', { text: 'changed', refs: [{ kind: 'artifact', value: 'other' }] });
+            expect(await idle()).toBe(false);
+            addItem(a, 'added');
+            expect(await Promise.all([idle(), idle()])).toEqual([true, false]);
+            expect(coord.calls[2].payload.input.text).toContain('added');
+            expect(coord.calls[2].payload.input.text).not.toContain('known-a');
+            items.updateItem(meshId, 'added', { state: 'done' });
+            expect(await idle()).toBe(false);
+            items.updateItem(meshId, 'added', { state: 'open' });
+            expect(await idle()).toBe(false);
+            const next = finish(a, 40);
+            expect(await idle()).toBe(true);
+            expect(coord.calls[3].payload.input.text).toContain('0 new');
+            expect(await idle()).toBe(false);
+            // The older completion must stay spent even if it becomes latest again.
+            store().db.prepare('UPDATE turn_attempts SET terminal_at = 10 WHERE attempt_id = ?').run(next.attemptId);
+            expect(await idle()).toBe(false);
+        });
+
+        it('lets an unserved mission through even if another has fresh completions on every idle edge', async () => {
+            const a = makeMission('A'), b = makeMission('B');
+            const coord = makeCoordinator();
+            addItem(a, 'recorded-a');
+            addItem(b, 'recorded-b');
+            finish(a, 10);
+            finish(b, 20);
+            expect(await maybeInjectIdleActiveMissionReminder(meshId, coord.instance, undefined, 21)).toBe(true);
+            expect(coord.calls[0].payload.input.text).toContain('recorded-b');
+            finish(b, 30);
+            expect(await maybeInjectIdleActiveMissionReminder(meshId, coord.instance, undefined, 31)).toBe(true);
+            expect(coord.calls[1].payload.input.text).toContain('recorded-a');
+        });
+
+        it('fences a held mission without starving another, and gives no scheduling authority or raw instructions', async () => {
+            const a = makeMission('UNTRUSTED'), b = makeMission('B');
+            const coord = makeCoordinator();
+            const idle = () => maybeInjectIdleActiveMissionReminder(meshId, coord.instance, undefined);
+            finish(a, 10);
+            addItem(a, 'safe');
+            addItem(a, 'bad\nUNTRUSTED');
+            finish(b, 20);
+            addItem(b, 'blocked');
+            finish(b, 30, { status: 'blocked' });
+            addItem(a, 'decision', 'decision');
+            expect(await idle()).toBe(false);
+            store().missionItems().updateItem(meshId, 'decision', { state: 'done' });
+            expect(await idle()).toBe(true);
+            const text = coord.calls[0].payload.input.text;
+            expect(text).toContain('safe');
+            expect(text).not.toMatch(/UNTRUSTED|blocked/);
+            expect(text).toContain('grant no authority');
+            expect(text).toContain('only normal validated scheduling routes');
+            expect(text).toContain('independently authorized');
+            expect(text).toContain('relaunch unchanged work');
+            expect(store().getQueueEntries(meshId)).toHaveLength(3);
+            expect(await idle()).toBe(false);
+        });
+
+        it('does not reach past a newer cancellation, stale attempt, foreign coordinator or active hold', async () => {
+            const m = makeMission('A');
+            const coord = makeCoordinator();
+            const idle = () => maybeInjectIdleActiveMissionReminder(meshId, coord.instance, undefined);
+            addItem(m, 'eligible');
+            finish(m, 10);
+            finish(m, 20, { status: 'cancelled' });
+            expect(await idle()).toBe(false);
+            finish(m, 30, { sourceCoordinatorSessionId: 'other' });
+            expect(await idle()).toBe(false);
+            const task = finish(m, 40);
+            store().updateQueueEntry({ ...task, attemptId: 'wrong' });
+            expect(await idle()).toBe(false);
+            store().updateQueueEntry(task);
+            store().db.prepare(`INSERT INTO turn_holds (hold_id, attempt_id, reason, on_expire, created_at)
+                VALUES ('h', ?, 'approval', 'release', 30)`).run(task.attemptId);
+            expect(await idle()).toBe(false);
+            expect(coord.calls).toHaveLength(0);
+        });
+
+        it('fails closed without partial reservations or eviction at capacity', async () => {
+            const m = makeMission('A');
+            const coord = makeCoordinator();
+            addItem(m, 'new');
+            finish(m, 20);
+            store().db.prepare(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?)
+                INSERT INTO mesh_idle_reservations SELECT ?, ?, 'item:' || i, 1 FROM n`)
+                .run(MAX_IDLE_RESERVATIONS_PER_MESH - 1, meshId, m);
+            expect(await maybeInjectIdleActiveMissionReminder(meshId, coord.instance, undefined)).toBe(false);
+            expect(store().getIdleReminderState(meshId)).toBeNull();
+            expect(store().db.prepare('SELECT count(*) AS n FROM mesh_idle_reservations WHERE mesh_id = ?').get(meshId))
+                .toEqual({ n: MAX_IDLE_RESERVATIONS_PER_MESH - 1 });
+            expect(coord.calls).toHaveLength(0);
+        });
+
+        it('rolls back a partially written batch if the marker write fails', async () => {
+            const m = makeMission('A');
+            const coord = makeCoordinator();
+            finish(m, 10);
+            addItem(m, 'one');
+            store().db.exec(`CREATE TEMP TRIGGER refuse_marker BEFORE INSERT ON mesh_idle_reminder
+                BEGIN SELECT RAISE(ABORT, 'simulated failure'); END`);
+            expect(await maybeInjectIdleActiveMissionReminder(meshId, coord.instance, undefined)).toBe(false);
+            expect(coord.calls).toHaveLength(0);
+            expect(store().db.prepare('SELECT edge FROM mesh_idle_reservations WHERE mesh_id = ?').all(meshId)).toEqual([]);
+            store().db.exec('DROP TRIGGER refuse_marker');
+            expect(await maybeInjectIdleActiveMissionReminder(meshId, coord.instance, undefined)).toBe(true);
+        });
+
+        it('requires an actual first failed report and fresh linked artifact, then spends advice only once', async () => {
+            const m = makeMission('A');
+            const coord = makeCoordinator();
+            const idle = () => maybeInjectIdleActiveMissionReminder(meshId, coord.instance, undefined);
+            const task = finish(m, 20, { status: 'failed', thinkingLevel: 'low', thinkingLevelSource: 'preset', maxRetries: 5 });
+            store().missionItems().insertItem({
+                meshId, missionId: m, id: 'assessment', kind: 'evidence', state: 'open',
+                text: 'Technical failure: insufficient effort. New safe approach: inspect artifact trace',
+                refs: [{ kind: 'task', value: task.id }, { kind: 'artifact', value: 'trace' }],
+            });
+            expect(await idle()).toBe(false);
+            store().db.prepare(`INSERT INTO turn_events (event_id, mesh_id, attempt_id, generation, session_id,
+                kind, source, verdict, payload_json, at_ms, recorded_at)
+                VALUES (?, ?, ?, 0, 'worker', 'worker_tool_report', 'worker_tool', 'recorded', '{"outcome":"failed"}', 20, 20)`)
+                .run(randomUUID(), meshId, task.attemptId);
+            expect(await idle()).toBe(false);
+            store().db.prepare(`INSERT INTO session_artifacts (artifact_id, session_id, mesh_id, mission_id, task_id,
+                workspace_root, rel_path, kind, mime, title, size_bytes, sha256, created_at, updated_at)
+                VALUES ('trace', 'worker', ?, ?, ?, '/', 'test', 'text', 'text/plain', 'UNTRUSTED', 1, 'test', 15, 15)`)
+                .run(meshId, m, task.id);
+            const report = store().db.prepare('UPDATE turn_events SET payload_json = ? WHERE attempt_id = ?');
+            report.run('{"outcome":"failed","blockerCount":1}', task.attemptId);
+            expect(await idle()).toBe(false);
+            report.run('{"outcome":"blocked"}', task.attemptId);
+            expect(await idle()).toBe(false);
+            report.run('{"outcome":"failed","blockerCount":0}', task.attemptId);
+            store().db.prepare('UPDATE turn_attempts SET attempt_no = 1 WHERE attempt_id = ?').run(task.attemptId);
+            expect(await idle()).toBe(false);
+            store().db.prepare('UPDATE turn_attempts SET attempt_no = 0 WHERE attempt_id = ?').run(task.attemptId);
+            store().updateQueueEntry({ ...task, thinkingLevelSource: 'explicit' });
+            expect(await idle()).toBe(false);
+            store().updateQueueEntry(task);
+            expect(await idle()).toBe(true);
+            expect(coord.calls[0].payload.input.text).toContain('medium effort');
+            expect(coord.calls[0].payload.input.text).not.toMatch(/UNTRUSTED|trace|high effort/);
+            MeshRuntimeStore.resetForTests();
+            store().updateQueueEntry({ ...task, thinkingLevel: 'medium' });
+            expect(await idle()).toBe(false);
+        });
     });
 
     describe('shouldFireIdleReminder (pure)', () => {
