@@ -212,7 +212,7 @@ describe('QUOTA GATE (claim path) — idle session on an exhausted node cannot c
           metadata: { source: 'oauth', failureKind: 'expired-token' },
         }),
         'claude-cli': claudeQuota({ weekly: { usedPercent: 32, windowMinutes: 10080, resetsAt: null } }),
-        'codex-cli': claudeQuota({ provider: 'codex-cli', weekly: { usedPercent: 18, windowMinutes: 10080, resetsAt: null } }),
+        'codex-cli': claudeQuota({ provider: 'codex-cli', weekly: { usedPercent: 18, windowMinutes: 10080, resetsAt: Date.now() + 60 * 60_000 } }),
       }, {
         policy: {
           slots: [

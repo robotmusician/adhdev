@@ -161,6 +161,24 @@ describe('mesh idle-active-mission reminder', () => {
             return task;
         }
 
+        it.each(['delivered', 'queued', 'refused', 'interrupted'])('spends eligible advice once on %s', async kind => {
+            const id = makeMission('Delivery');
+            finish(id, 20);
+            const coord = makeCoordinator({ kind });
+            const submit = vi.spyOn(coord.instance.input, 'submit');
+            if (kind === 'interrupted') submit.mockRejectedValueOnce(new Error('interrupted'));
+            const idle = () => maybeInjectIdleActiveMissionReminder(meshId, coord.instance, undefined);
+            const count = () => store().db.prepare('SELECT count(*) AS n FROM mesh_idle_reservations WHERE mesh_id = ?').get(meshId);
+            expect(await idle()).toBe(false);
+            expect(count()).toMatchObject({ n: 0 });
+            expect(submit).not.toHaveBeenCalled();
+            addItem(id, 'eligible');
+            expect(await idle()).toBe(['delivered', 'queued'].includes(kind));
+            expect(count()).toMatchObject({ n: 2 });
+            MeshRuntimeStore.resetForTests();
+            expect(await idle()).toBe(false);
+            expect(submit).toHaveBeenCalledTimes(1);
+        });
         it('scans past spent missions, suppresses A-B-A across restart and separates completion from new item IDs', async () => {
             const a = makeMission('A'), b = makeMission('B');
             const coord = makeCoordinator();

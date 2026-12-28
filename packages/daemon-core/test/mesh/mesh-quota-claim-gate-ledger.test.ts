@@ -324,10 +324,28 @@ describe('QUOTA-CLAIM-GATE-LEDGER — quota claim gate transitions are recorded 
     }
   })
 
+  it('does not let a provider pin bypass a missing Codex weekly reset', async () => {
+    const meshId = 'mesh_quota_unverified_' + randomUUID()
+    try {
+      setMesh(meshId, [quotaNode({ 'codex-cli': codexQuota() })], { routingLongMinPercent: 25 })
+      const components = createComponents(meshId, [
+        { sessionId: 'sess-codex', workingDir: NODE_WS, meshNodeId: NODE_ID, providerType: 'codex-cli' },
+      ])
+      enqueueTask(meshId, 'pinned codex work', {
+        targetNodeId: NODE_ID, taskMode: 'live_debug_readonly', readonly: true,
+        difficulty: 'medium', requiredTags: ['provider=codex-cli'],
+      })
+      expect((await triggerMeshQueue(components, meshId)).claimed).toBe(false)
+      const entries = readLocalRecords(meshId, { kind: ['quota_claim_gate'] })
+      expect(entries[0].payload).toMatchObject({ phase: 'blocked', reason: 'codex_quota_unverified' })
+    } finally {
+      cleanup(meshId)
+    }
+  })
   it('records "overridden_by_pin" (not "blocked") when a provider-pinned task is claimed through a low quota gate', async () => {
     const meshId = `mesh_quota_ledger_pin_override_${randomUUID().slice(0, 8)}`
     try {
-      setMesh(meshId, [quotaNode({ 'codex-cli': codexQuota({ weekly: { usedPercent: 86, windowMinutes: 10080, resetsAt: null } }) })], { routingLongMinPercent: 25 })
+      setMesh(meshId, [quotaNode({ 'codex-cli': codexQuota({ weekly: { usedPercent: 86, windowMinutes: 10080, resetsAt: Date.now() + 60 * 60_000 } }) })], { routingLongMinPercent: 25 })
       const components = createComponents(meshId, [
         { sessionId: 'sess-codex', workingDir: NODE_WS, meshNodeId: NODE_ID, providerType: 'codex-cli' },
       ])
