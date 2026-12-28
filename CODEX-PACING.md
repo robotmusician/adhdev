@@ -12,11 +12,17 @@ Set-Location "$HOME\adhdev-local"
 node scripts/pc-server.mjs setup
 ```
 
-Setup checks the submodule and login, runs npm ci and npm run build, starts the server in the foreground, then installs a per-user Windows Startup command after an HTTP response. For a remote session, run setup in a separate PowerShell window or use Start-Process node with the argument list scripts/pc-server.mjs,setup and the checkout as working directory. Watch build logs. The daemon must keep running after the installation session ends.
+Setup checks the submodule and login, runs npm ci and npm run build, starts the server in the foreground, then installs a per-user Windows Startup command after a successful /health response with the launched daemon PID. For a remote session, run setup in a separate PowerShell window or use Start-Process node with the argument list scripts/pc-server.mjs,setup and the checkout as working directory. Watch build logs. The daemon must keep running after the installation session ends.
 
 Verify http://127.0.0.1:3847/ in a browser, confirm the owning process and loopback binding, check the Startup file ADHDev-local.cmd and confirm that the dashboard sees Codex and current weekly usage. Do not enable automated work until readings are verified. Use one small test job before onboarding more repositories. Use Codex-only slots to avoid other providers. Never commit credentials.
 
-The server runs while the PC is awake and signed in. Close the server console to stop it. To restart, run node scripts/pc-server.mjs start. To remove sign-in launch, run node scripts/pc-server.mjs disable-login. This does not stop the current session. To restore it use enable-login.
+The server runs while the PC is awake and signed in. Stop it intentionally with Ctrl+C in the supervisor console before updating the build (wait for active jobs to reach a safe checkpoint). To restart, run node scripts/pc-server.mjs start. To remove sign-in launch, run node scripts/pc-server.mjs disable-login. This does not stop the current session. To restore it use enable-login.
+
+The launcher owns a local-only supervisor mutex at 127.0.0.1:3848 while running. It will not start a second daemon if either supervisor or daemon port is occupied. It verifies /health on 3847 against the launched process PID and saves timestamped supervisor lifecycle events to pc-server.log (rotated at 1 MiB, keeping one prior log). Daemon console output is not copied into this log. After an unexpected exit, the supervisor retries with exponential delay; five consecutive unstable launches pause recovery and return a failing exit code. A run lasting at least five minutes after verified startup resets the crash counter. A clean exit after verified startup or an intentional supervisor stop does not restart. If the process remains alive but health is unconfirmed, the supervisor logs the problem rather than killing a daemon that may still own running workers. Inspect the console, log, and running workers before manually restarting. An ordinary quota or claim hold does not cause a restart: it is not a process failure.
+
+Windows sign-in startup is not an unattended system service: it cannot recover the PC from power loss, sleep, logout or loss of sign-in, and cannot restart a supervisor that is itself killed. Configure the existing host's power and sign-in settings deliberately rather than automatically exposing ports or bypassing authentication. Verify startup and non-duplicating worker recovery on the actual Windows PC before enabling automated work.
+
+Run the isolated launcher regression suite using `node --test scripts/pc-server.test.mjs` on a disposable machine that has no other services on 3847 or 3848. It uses fake daemons, never launches Codex, and does not touch production state. POSIX signal recovery is tested in the fixture; Windows Ctrl+C and startup-file behavior require live acceptance.
 
 ## Account-wide pacing
 
