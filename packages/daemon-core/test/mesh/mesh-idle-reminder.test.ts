@@ -94,6 +94,7 @@ describe('mesh idle-active-mission reminder', () => {
     });
 
     afterEach(() => {
+        vi.unstubAllEnvs();
         try {
             const store = MeshRuntimeStore.getInstance();
             store.clearMissionsForMesh(meshId);
@@ -101,6 +102,40 @@ describe('mesh idle-active-mission reminder', () => {
         } catch { /* fresh store */ }
         __clearLocalRecordsForTests(meshId);
         MeshRuntimeStore.resetForTests();
+    });
+
+    it('discovers only recorded remaining work once per change across store reopen and concurrent edges', async () => {
+        vi.stubEnv('ADHDEV_MESH_NEXT_WORK', '1');
+        const mission = upsertMeshMission(meshId, { title: 'Active', goal: 'No inferred work' });
+        const coord = makeCoordinator();
+        const idle = (now: number) => maybeInjectIdleActiveMissionReminder(meshId, coord.instance, undefined, now);
+        const store = MeshRuntimeStore.getInstance();
+        const task = enqueueTask(meshId, 'finished', { missionId: mission.id, difficulty: 'medium' });
+        store.updateQueueEntry({ ...task, status: 'completed' });
+        const add = (id: string) => MeshRuntimeStore.getInstance().missionItems().insertItem({
+            meshId, missionId: mission.id, id, text: 'Verify recorded change', kind: 'remaining', state: 'open', refs: [],
+        });
+        add('recorded-a');
+        expect(await idle(100)).toBe(false);
+        store.db.prepare(`INSERT INTO turn_attempts
+            (attempt_id,scope,mesh_id,task_id,session_id,owner_daemon_id,state,terminal_outcome,terminal_at,accepted_at,created_at,updated_at)
+            VALUES (?, 'mesh_queue', ?, ?, 'worker', 'local', 'completed', 'completed', 20, 1, 1, 20)`)
+            .run(randomUUID(), meshId, task.id);
+        expect(await Promise.all([idle(200), idle(201)])).toEqual([true, false]);
+        expect(coord.calls[0].payload.input.text).toContain('recorded-a');
+        MeshRuntimeStore.resetForTests();
+        expect(await idle(900_000)).toBe(false);
+        add('recorded-b');
+        expect(await idle(900_001)).toBe(true);
+        expect(coord.calls[1].payload.input.text).toContain('recorded-b');
+        expect(await idle(1_800_000)).toBe(false);
+        expect(coord.calls).toHaveLength(2);
+        add('recorded-c');
+        const refused = makeCoordinator({ kind: 'refused' });
+        expect(await maybeInjectIdleActiveMissionReminder(meshId, refused.instance, undefined, 1_800_001)).toBe(false);
+        expect(refused.calls).toHaveLength(1);
+        MeshRuntimeStore.resetForTests();
+        expect(await idle(2_700_000)).toBe(false);
     });
 
     describe('shouldFireIdleReminder (pure)', () => {

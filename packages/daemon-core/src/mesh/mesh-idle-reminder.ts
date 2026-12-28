@@ -11,7 +11,7 @@
  * Precedent: mesh-missions.ts `maybeEmitMissionCloseCandidate` — a terminal-edge,
  * once-per-edge coordinator nudge with an idempotency marker. This mirrors that
  * shape, but the "edge" is the coordinator's idle transition (fired by the fast-path
- * in mesh-event-forwarding and the slow-path idle tick in mesh-reconcile-loop) and
+ * in mesh-event-forwarding) and
  * the idempotency marker is a time+mission-set debounce held in MeshRuntimeStore
  * (getIdleReminderState / setIdleReminderState). Fully best-effort: a throw here must
  * never break the drain/injection path that called it.
@@ -92,7 +92,9 @@ import { isCarryOverMissionRecord } from '@adhdev/mesh-shared';
 import { getMeshMissions, type MeshMissionRecord } from './mesh-missions.js';
 import { getQueue, getActiveDirectDispatches, getQueueEntryById } from './mesh-work-queue.js';
 import type { MissionItemRecord } from './mesh-mission-items-store.js';
-import { readActiveWorkRecords, readRefineJobRecords } from './mesh-local-records.js';
+import { readActiveWorkRecords, readRefineJobRecords, readTurnTerminalViews } from './mesh-local-records.js';
+import { decideNextWork } from './mesh-next-work.js';
+import { isWeakCompletionEvidence } from './mesh-events-utils.js';
 import { buildMeshActiveWork } from './mesh-active-work.js';
 import type { MeshActiveWorkLedgerSnapshot } from './mesh-active-work.js';
 import { buildMeshAsyncRefineJobs, summarizeMeshAsyncRefineJobs } from './mesh-refine-status.js';
@@ -464,19 +466,41 @@ export async function maybeInjectIdleActiveMissionReminder(
         ).activeJobs;
         if (activeRefineJobs.length > 0) return false;
 
-        // Debounce — same mission set within the window is nudged at most once.
         const store = MeshRuntimeStore.getInstance();
-        const unattended = collectUnattendedItems(meshId, activeMissions, now);
-        const hash = reminderSetHash(activeMissions, unattended);
         const last = store.getIdleReminderState(meshId);
-        if (!shouldFireIdleReminder(last, hash, now)) return false;
-        // The reminder says "one-time". Within one process the funnel's messageId dedupe makes a
-        // window re-fire for the same set a no-op, but that memory dies with the daemon: live QA
-        // 2026-10-29 saw the notice re-injected after every restart. A marker written by an
-        // EARLIER process therefore suppresses the reminder unless the set GREW.
-        if (last?.priorProcess && !missionSetGrew(last.missionSetHash, hash)) return false;
-
-        const message = buildIdleReminderMessage(activeMissions, unattended, now);
+        const durable = process.env.ADHDEV_MESH_NEXT_WORK === '1';
+        let hash: string;
+        let message: string;
+        if (durable) {
+            // Use only the latest committed turn. Never reach past a newer hold or cancellation.
+            const [terminal] = readTurnTerminalViews(meshId, { tail: 1 });
+            if (!terminal?.taskId || isWeakCompletionEvidence(terminal.payload)) return false;
+            const task = getQueueEntryById(meshId, terminal.taskId);
+            if (!task?.missionId || !activeMissions.some(m => m.id === task.missionId)
+                || task.origin === 'stage' || task.status !== terminal.payload?.outcome
+                || (task.attemptId && task.attemptId !== terminal.payload?.attemptId)) return false;
+            const decision = decideNextWork({
+                task, terminalAt: Date.parse(terminal.timestamp),
+                reason: String((terminal.payload.detail as { code?: string } | undefined)?.code ?? terminal.payload.reason ?? ''),
+                items: store.missionItems().listItems(meshId, task.missionId, { states: ['open'] }),
+                maxRetries: policy?.maxTaskRetries ?? 1, previous: last?.missionSetHash,
+            });
+            if (decision.kind !== 'discover' && decision.kind !== 'recommend') return false;
+            hash = decision.marker;
+            message = `[System] Mission ${task.missionId}. ` + (decision.kind === 'discover'
+                ? `Review only recorded remaining items ${decision.itemIds.join(', ')} for eligible next work. `
+                : `Review evidence ${decision.evidenceId} for task ${task.id}. Consider ${decision.effort} effort only if the new approach is safe and untried. `)
+                + 'Do not invent tasks, dispatch, clone, or launch. Respect approvals, checkpoints, ownership and quota gates.';
+            // Reserve before yielding to submit. An uncertain send or crash spends this one
+            // opportunity; a later idle edge must not purchase the same turn again.
+            store.setIdleReminderState(meshId, { emittedAt: now, missionSetHash: hash });
+        } else {
+            const unattended = collectUnattendedItems(meshId, activeMissions, now);
+            hash = reminderSetHash(activeMissions, unattended);
+            if (!shouldFireIdleReminder(last, hash, now)) return false;
+            if (last?.priorProcess && !missionSetGrew(last.missionSetHash, hash)) return false;
+            message = buildIdleReminderMessage(activeMissions, unattended, now);
+        }
         // D2: one message per (mesh, mission set) — a re-fired edge for the same set is
         // the funnel's `duplicate`, never a second bubble. Always queued behind a turn.
         const outcome = await coordinator.input.submit({
@@ -487,10 +511,9 @@ export async function maybeInjectIdleActiveMissionReminder(
             policy: { mode: 'queue' },
             createdAt: now,
         });
-        // Mark only a reminder that actually reached the session (delivered or parked in
-        // its queue); a refusal leaves the edge free to retry the reminder next time.
+        // Legacy reminders retry refusals. Durable decisions already reserved their edge.
         if (outcome.kind !== 'delivered' && outcome.kind !== 'queued') return false;
-        store.setIdleReminderState(meshId, { emittedAt: now, missionSetHash: hash });
+        if (!durable) store.setIdleReminderState(meshId, { emittedAt: now, missionSetHash: hash });
         LOG.info(
             'MeshIdleReminder',
             `${outcome.kind === 'queued' ? 'Queued' : 'Injected'} idle reminder for mesh ${meshId} (${activeMissions.length} active mission(s), fully idle)`,
