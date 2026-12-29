@@ -47,8 +47,21 @@ interface TurnTerminal {
     summary?: SummaryRef;
 }
 
+/** Original queue policy only. Neither retry approval nor provider effort. */
+export type QueueRetryBudget = Readonly<{
+    version: 1;
+    meshId: string;
+    taskId: string;
+    attemptId: string;
+    attemptNo: number;
+    generation: number;
+    maxRetries: number | null;
+    maxTaskRetries: number;
+}>;
+
 /** Content-free annotations stored on the attempt (`data_json`). */
 export interface TurnAttemptData {
+    readonly queueRetryBudget?: QueueRetryBudget;
     /** A cap/reclaim retains the exact writer until the stop port proves quiescence. */
     writerStop?: { requestId: string; reason: TurnReason; requestedAt: number; tries: number; escalated: boolean; confirmed?: boolean;
         /** Settled without a quiescence receipt: the writer node was unreachable past the bound, or removed from the mesh. */

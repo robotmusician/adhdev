@@ -14,11 +14,12 @@
 
 import { meshNodeIdMatches, sessionIdsEquivalent, type ConsumeProfile, type TurnAttemptRef } from '@adhdev/mesh-shared';
 import type { TurnLedger } from './turn-ledger/ledger.js';
-import type { TurnAttempt } from './turn-ledger/types.js';
+import type { QueueRetryBudget, TurnAttempt } from './turn-ledger/types.js';
 
 /** The slice of a queue row this module reads. */
 interface QueueDispatchTask {
     id: string;
+    maxRetries?: number;
     dispatchNonce?: number;
     sourceCoordinatorSessionId?: string;
 }
@@ -31,6 +32,24 @@ export function dispatchMessageId(task: QueueDispatchTask): string {
 /** Attempt id of a queue task's Nth attempt (UNIQUE (mesh_id, task_id, attempt_no)). */
 export function queueAttemptId(meshId: string, taskId: string, attemptNo: number): string {
     return `mesh_queue:${meshId}:${taskId}:${attemptNo}`;
+}
+
+function isCount(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Require complete opening policy for this exact generation. Never consult the current queue. */
+export function readQueueRetryBudget(attempt: TurnAttempt | null | undefined): QueueRetryBudget | null {
+    const budget = attempt?.data?.queueRetryBudget;
+    if (!attempt || attempt.scope !== 'mesh_queue' || !budget || budget.version !== 1
+        || typeof budget.meshId !== 'string' || !budget.meshId.trim() || budget.meshId !== attempt.meshId
+        || typeof budget.taskId !== 'string' || !budget.taskId.trim() || budget.taskId !== attempt.taskId
+        || !isCount(budget.attemptNo) || budget.attemptNo !== attempt.attemptNo
+        || budget.attemptId !== attempt.attemptId || budget.attemptId !== queueAttemptId(budget.meshId, budget.taskId, budget.attemptNo)
+        || budget.generation !== 0 || budget.generation !== attempt.generation
+        || !isCount(budget.maxRetries) || !isCount(budget.maxTaskRetries) || budget.maxTaskRetries !== attempt.maxTaskRetries
+        || Object.keys(budget).length !== 8) return null;
+    return Object.freeze({ ...budget });
 }
 
 /** States in which the attempt already consumed a prompt — a second injection would double-execute. */
@@ -103,7 +122,13 @@ export function openOrResumeQueueAttempt(ledger: Pick<TurnLedger, 'store' | 'obs
                 ...(coordinatorSessionId ? { sessionId: coordinatorSessionId } : {}),
             },
         } : {}),
-    });
+    }, isCount(args.maxTaskRetries) ? {
+        localQueueRetryBudget: Object.freeze({
+            version: 1, meshId: args.meshId, taskId: args.task.id, attemptId, attemptNo, generation: ref.generation,
+            maxRetries: isCount(args.task.maxRetries) ? args.task.maxRetries : null,
+            maxTaskRetries: args.maxTaskRetries,
+        }),
+    } : {});
     if (result.verdict === 'rejected') throw new Error(`dispatch_accepted rejected (${result.rejection ?? 'unknown'})`);
     // Only an applied open creates the row. Any other verdict means there is no
     // attempt behind `ref`, and a dispatch without one can never be closed.

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'fs';
 import { join } from 'path';
-import { openOrResumeQueueAttempt, queueAttemptId } from '../../src/mesh/mesh-queue-dispatch-evidence.js';
+import { openOrResumeQueueAttempt, queueAttemptId, readQueueRetryBudget } from '../../src/mesh/mesh-queue-dispatch-evidence.js';
+import { loadBetterSqlite3 } from '../../src/system/load-better-sqlite3.js';
 import { dispatch as _unused, evd, ledgerOn, memDb, recordingHost, T0 } from '../turn-ledger/ledger-harness.js';
 
 // C2/C4 (C-W4): the queue claim reports EVIDENCE; the reducer opens, binds,
@@ -16,12 +17,79 @@ const drainStop = async () => { for (let i = 0; i < 12; i++) await Promise.resol
 
 const TASK = { id: 't1', dispatchNonce: 3, sourceCoordinatorSessionId: 'coord-s' };
 
-function open(ledger: ReturnType<typeof ledgerOn>, sessionId = 's1') {
+function open(ledger: ReturnType<typeof ledgerOn>, sessionId = 's1', maxRetries?: number, maxTaskRetries = 1) {
     return openOrResumeQueueAttempt(ledger, {
-        meshId: MESH, task: TASK, nodeId: 'n1', sessionId, providerType: 'claude-cli',
-        consumeProfile: 'default', maxTaskRetries: 1, coordinatorDaemonId: 'daemon_mach_c', now: T0,
+        meshId: MESH, task: { ...TASK, ...(maxRetries !== undefined ? { maxRetries } : {}) }, nodeId: 'n1', sessionId, providerType: 'claude-cli',
+        consumeProfile: 'default', maxTaskRetries, coordinatorDaemonId: 'daemon_mach_c', now: T0,
     });
 }
+
+describe('local queue retry budget', () => {
+    const attemptId = queueAttemptId(MESH, TASK.id, 0);
+    const options = () => ({ selfDaemonId: 'daemon_mach_c', host: recordingHost(), ports: { cancelDispatch: confirmedStop } });
+
+    it.each([[0, 2], [1, 0], [2, 1]])('retains task %i and mesh %i across restart, replay and rebind', (maxRetries, maxTaskRetries) => {
+        const db = memDb();
+        open(ledgerOn(db, options()), 's1', maxRetries, maxTaskRetries);
+        const image = db.serialize();
+        db.close();
+        const reopened = new (loadBetterSqlite3())(image);
+        try {
+            const ledger = ledgerOn(reopened, options());
+            const expected = { version: 1, meshId: MESH, taskId: TASK.id, attemptId, attemptNo: 0, generation: 0, maxRetries, maxTaskRetries };
+            expect(readQueueRetryBudget(ledger.getAttempt(attemptId))).toEqual(expected);
+            open(ledger, 's1', 5, 6);
+            open(ledger, 's2', 7, 8);
+            expect(readQueueRetryBudget(ledger.getAttempt(attemptId))).toEqual(expected);
+            expect(reopened.prepare("SELECT 1 FROM turn_events WHERE payload_json LIKE '%maxRetries%'").get()).toBeUndefined();
+        } finally {
+            reopened.close();
+        }
+    });
+
+    it('keeps an unspecified task limit unknown and never upgrades a legacy row', () => {
+        const db = memDb();
+        const ledger = ledgerOn(db, options());
+        open(ledger);
+        expect(ledger.getAttempt(attemptId)?.data.queueRetryBudget).toMatchObject({ maxRetries: null, maxTaskRetries: 1 });
+        expect(readQueueRetryBudget(ledger.getAttempt(attemptId))).toBeNull();
+        db.prepare("UPDATE turn_attempts SET data_json = '{}' WHERE attempt_id = ?").run(attemptId);
+        open(ledger, 's2', 2, 2);
+        expect(ledger.getAttempt(attemptId)?.data.queueRetryBudget).toBeUndefined();
+        expect(readQueueRetryBudget(ledger.getAttempt(attemptId))).toBeNull();
+        expect(readQueueRetryBudget(null)).toBeNull();
+    });
+
+    it('rejects malformed, foreign and stale persisted annotations', () => {
+        const db = memDb();
+        const ledger = ledgerOn(db, options());
+        open(ledger, 's1', 1, 2);
+        const original = readQueueRetryBudget(ledger.getAttempt(attemptId))!;
+        expect(original).toBeTruthy();
+        for (const change of [
+            { version: 2 }, { meshId: 'other' }, { taskId: 'other' }, { attemptId: 'other' }, { attemptNo: 1 },
+            { generation: 1 }, { maxRetries: undefined }, { maxRetries: -1 }, { maxRetries: 0.5 }, { maxRetries: '0' },
+            { maxTaskRetries: 0 }, { maxTaskRetries: null }, { approved: true },
+        ]) {
+            db.prepare('UPDATE turn_attempts SET data_json = ? WHERE attempt_id = ?')
+                .run(JSON.stringify({ queueRetryBudget: { ...original, ...change } }), attemptId);
+            expect(readQueueRetryBudget(ledger.getAttempt(attemptId))).toBeNull();
+        }
+    });
+
+    it('ignores budget claims inside dispatch evidence', () => {
+        const ledger = ledgerOn(memDb(), options());
+        const claim = { maxRetries: 2, queueRetryBudget: { version: 1, maxRetries: 2 } };
+        const evidence = {
+            eventId: 'other', kind: 'dispatch_accepted', source: 'dispatch', scope: 'mesh_queue',
+            meshId: MESH, taskId: TASK.id, attemptRef: { attemptId, generation: 0 }, attemptNo: 0,
+            messageId: 'msg', sessionId: 's1', observedBy: 'daemon_mach_c', at: T0, maxTaskRetries: 1,
+        } as const;
+        expect(ledger.observe({ ...evidence, ...claim }).rejection).toBe('invalid_evidence');
+        expect(ledger.observe(evidence).verdict).toBe('applied');
+        expect(ledger.getAttempt(attemptId)!.data.queueRetryBudget).toBeUndefined();
+    });
+});
 
 describe('openOrResumeQueueAttempt', () => {
     it('a first claim observes dispatch_accepted → R1 opens attempt #0 with await_delivery + hard_ceiling holds', () => {
@@ -41,7 +109,8 @@ describe('openOrResumeQueueAttempt', () => {
         const db = memDb();
         const host = recordingHost();
         const ledger = ledgerOn(db, { selfDaemonId: 'daemon_mach_c', host, ports: { cancelDispatch: confirmedStop } });
-        const first = open(ledger) as { ref: { attemptId: string; generation: number } };
+        const first = open(ledger, 's1', 0, 2) as { ref: { attemptId: string; generation: number } };
+        const original = readQueueRetryBudget(ledger.getAttempt(first.ref.attemptId));
         const reclaim = ledger.observe(evd('dispatch_failed', { workerAbsent: false, reason: 'transport_error' }, {
             source: 'dispatch', attemptRef: first.ref, sessionId: 's1', observedBy: 'daemon_mach_c',
         }));
@@ -49,7 +118,9 @@ describe('openOrResumeQueueAttempt', () => {
         expect(reclaim.attempt?.state).toBe('stopping');
         await drainStop();
         expect(host.calls).toContain('requeue:t1');
-        const again = open(ledger, 's2');
+        const again = open(ledger, 's2', 2, 0);
+        expect(ledger.getAttempt(first.ref.attemptId)?.data.queueRetryBudget).toEqual(original);
+        expect(readQueueRetryBudget(ledger.getAttempt(first.ref.attemptId))).toBeNull();
         expect(again).toEqual({ ref: { attemptId: first.ref.attemptId, generation: 1 } });
         // One open plus one R1r rebind to s2 (the attempt row itself is not re-opened).
         expect((db.prepare(`SELECT COUNT(*) AS n FROM turn_events WHERE kind = 'dispatch_accepted'`).get() as { n: number }).n).toBe(2);
@@ -99,11 +170,13 @@ describe('openOrResumeQueueAttempt', () => {
     it('a terminal latest attempt is a retry: attemptNo + 1 opens a fresh row', async () => {
         const db = memDb();
         const ledger = ledgerOn(db, { selfDaemonId: 'daemon_mach_c', host: recordingHost(), ports: { cancelDispatch: confirmedStop } });
-        const first = open(ledger) as { ref: { attemptId: string; generation: number } };
+        const first = open(ledger, 's1', 0, 2) as { ref: { attemptId: string; generation: number } };
         ledger.observe(evd('session_error', { reason: 'spawn_failed' }, { source: 'dispatch', attemptRef: first.ref, observedBy: 'daemon_mach_c' }));
         await drainStop();
         expect(ledger.isTerminal(first.ref.attemptId)).toBe(true);
-        expect(open(ledger)).toEqual({ ref: { attemptId: queueAttemptId(MESH, 't1', 1), generation: 0 } });
+        expect(open(ledger, 's1', 2, 0)).toEqual({ ref: { attemptId: queueAttemptId(MESH, 't1', 1), generation: 0 } });
+        expect(readQueueRetryBudget(ledger.getAttempt(first.ref.attemptId))).toMatchObject({ attemptNo: 0, maxRetries: 0, maxTaskRetries: 2 });
+        expect(readQueueRetryBudget(ledger.getAttempt(queueAttemptId(MESH, 't1', 1)))).toMatchObject({ attemptNo: 1, maxRetries: 2, maxTaskRetries: 0 });
     });
 });
 

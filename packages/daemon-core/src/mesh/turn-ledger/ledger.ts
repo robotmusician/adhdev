@@ -57,7 +57,7 @@ import {
     type TurnTxnHost,
     type TxnHostResult,
 } from './effects.js';
-import { type TurnAttempt, type TurnEffect } from './types.js';
+import { type QueueRetryBudget, type TurnAttempt, type TurnEffect } from './types.js';
 
 /** Appends one entry; resolves with the appended coordinates. */
 export interface TurnPublisherPort {
@@ -102,6 +102,8 @@ export interface TurnLedgerDeps {
 }
 
 export interface ObserveOptions {
+    /** Supplied only by the local queue claim, outside serialized evidence. */
+    localQueueRetryBudget?: QueueRetryBudget;
     /** Local audit of the authenticated host stop receipt; never wire evidence. */
     writerStopReceipt?: Record<string, unknown>;
     /** Worker side: the attempt's owner, when it is not this daemon (from the instance's attemptRef/dispatch). */
@@ -545,6 +547,10 @@ export function createTurnLedger(deps: TurnLedgerDeps): TurnLedger {
 
         const next = result.attempt;
         if (result.verdict === 'applied' && next) {
+            if (opened && result.rule === 'R1' && next.scope === 'mesh_queue' && evidence.source === 'dispatch'
+                && !opts.src && !opts.owner && opts.localQueueRetryBudget) {
+                next.data = { ...next.data, queueRetryBudget: opts.localQueueRetryBudget };
+            }
             store.upsertAttempt(next, nowMs);
             store.syncHolds(next.attemptId, result.holds, nowMs);
         }
