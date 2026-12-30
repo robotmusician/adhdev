@@ -23,6 +23,7 @@ import { LOG } from '../logging/logger.js';
 import type { LocalMeshEntry } from '../repo-mesh-types.js';
 import { resolveMeshPolicy } from '../repo-mesh-types.js';
 import { MeshRuntimeStore } from './mesh-runtime-store.js';
+import { deferLocalCodexScan } from './mesh-quota-wake.js';
 import { triggerMeshQueue } from './mesh-events-coordinator.js';
 import { resolveCoordinatorDaemonIds, daemonHostsMesh, resolveCoordinatorSelfIds } from './mesh-reconcile-identity.js';
 import { runDiskRetentionSweep, detectAndSignalOrphanWorktrees } from './mesh-disk-retention.js';
@@ -79,6 +80,7 @@ export async function claimPendingQueues(components: DaemonComponents, meshes?: 
             if (store.pendingQueueTaskCount(mesh.id) === 0) continue;
         } catch { /* fall through and let triggerMeshQueue decide */ }
         try {
+            if (store && deferLocalCodexScan(components, mesh, store)) continue;
             await triggerMeshQueue(components, mesh.id);
         } catch (e: any) {
             LOG.warn('MeshHousekeeping', `Pending-claim trigger failed for mesh ${mesh.id}: ${e?.message || e}`);
