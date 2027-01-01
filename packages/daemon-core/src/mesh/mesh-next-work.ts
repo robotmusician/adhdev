@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { isTurnEvidence } from '@adhdev/mesh-shared';
+import { dispatchMessageId } from './mesh-queue-dispatch-evidence.js';
 import type { MissionItemRecord } from './mesh-mission-items-store.js';
 import type { MeshRuntimeStore } from './mesh-runtime-store.js';
 import type { MeshWorkQueueEntry } from './mesh-work-queue-types.js';
@@ -70,32 +72,90 @@ export function decideNextWork({ task, reason, terminalAt, items, maxRetries, sp
         if (tasks.length !== 1 || tasks[0].value !== task.id) return false;
         const artifact = /^Technical failure: insufficient effort\. New safe approach: inspect artifact ([\w-]+)$/i.exec(i.text.trim())?.[1];
         return safeId(artifact) && !task.inputArtifactIds?.includes(artifact)
+            && i.refs.filter(r => r.kind === 'artifact').length === 1
             && i.refs.some(r => r.kind === 'artifact' && r.value === artifact)
             && verifiedFailure.hasNewArtifact(artifact);
     });
     return assessment ? { kind: 'recommend', edges: [edge], evidenceId: assessment.id, effort } : { kind: 'stop' };
 }
 
-function verifyFailure(store: MeshRuntimeStore, task: MeshWorkQueueEntry, attempt: TurnAttempt): Evidence['verifiedFailure'] {
-    if (task.attemptId !== attempt.attemptId || attempt.terminal?.strength !== 'tool_report'
+type FailureEvent = {
+    event_id: string; mesh_id: string; generation: number; session_id: string;
+    kind: string; source: string; verdict: string; at_ms: number; recorded_at: number;
+    from_state: string; to_state: string; payload_json: string;
+};
+
+function appliedEvidence(row: FailureEvent, attempt: TurnAttempt) {
+    const { meshId, evidence } = JSON.parse(row.payload_json);
+    if (row.verdict !== 'applied' || meshId !== attempt.meshId || !isTurnEvidence(evidence)
+        || evidence.kind !== row.kind || evidence.source !== row.source || evidence.eventId !== row.event_id
+        || evidence.sessionId !== attempt.sessionId || evidence.at !== row.at_ms
+        || evidence.attemptRef?.attemptId !== attempt.attemptId || evidence.attemptRef.generation !== attempt.generation
+        || (evidence.taskId !== undefined && evidence.taskId !== attempt.taskId)) return;
+    return evidence;
+}
+
+function verifyFailure(store: MeshRuntimeStore, task: MeshWorkQueueEntry, attempt: TurnAttempt, now: number): Evidence['verifiedFailure'] {
+    // Artifacts have no attempt/generation key and the audit does not list artifact IDs.
+    // Only attribute a registration within one unambiguous, unreclaimed execution.
+    if (!task.attemptId || task.attemptId !== attempt.attemptId || attempt.terminal?.strength !== 'tool_report'
+        || task.id !== attempt.taskId || task.meshId !== attempt.meshId || !attempt.sessionId.trim()
+        || task.assignedSessionId !== attempt.sessionId || attempt.attemptNo !== 0 || attempt.generation !== 0
+        || attempt.prevGeneration || attempt.reclaimCount !== 0 || attempt.redriveCount !== 0
+        || (task.strandedReclaimCount ?? 0) !== 0 || task.dispatchNonce !== (attempt.dispatchNonce ?? undefined)
+        || attempt.messageId !== dispatchMessageId(task)
         || attempt.terminal.reason !== 'worker_reported' || attempt.hollowCount !== 0
         || !Number.isSafeInteger(attempt.maxTaskRetries) || attempt.maxTaskRetries < 1) return;
-    // A legacy blocked report can have a stored 'failed' terminal. Require the
-    // worker's actual matching report, including generation and session.
-    const report = store.db.prepare(`
-        SELECT 1 FROM turn_events WHERE mesh_id = ? AND attempt_id = ? AND generation = ?
-          AND session_id = ? AND kind = 'worker_tool_report' AND source = 'worker_tool'
-          AND verdict = 'recorded'
-        GROUP BY attempt_id HAVING count(*) = 1 AND json_extract(payload_json, '$.outcome') = 'failed'
-          AND coalesce(json_extract(payload_json, '$.blockerCount'), 0) = 0
-    `).get(task.meshId, attempt.attemptId, attempt.generation, attempt.sessionId);
-    if (!report) return;
+    if (store.db.prepare(`SELECT 1 FROM turn_attempts WHERE mesh_id = ? AND task_id = ? AND attempt_id <> ?`)
+        .get(task.meshId, task.id, attempt.attemptId)) return;
+
+    // Count before filtering by identity so conflicting records cannot disappear.
+    // consume also sets deliveredAt, even in the absence of a dispatch ack.
+    const events = store.db.prepare(`
+        SELECT event_id, mesh_id, generation, session_id, kind, source, verdict, at_ms, recorded_at,
+               from_state, to_state, payload_json FROM turn_events WHERE attempt_id = ?
+          AND kind IN ('delivered','turn_started','worker_tool_report','worker_report','session_rebound')
+        ORDER BY rowid LIMIT 5
+    `).all(attempt.attemptId) as FailureEvent[];
+    if (events.length !== 4 || events.some(e => e.mesh_id !== task.meshId || e.generation !== attempt.generation
+        || e.session_id !== attempt.sessionId || !Number.isSafeInteger(e.at_ms) || !Number.isSafeInteger(e.recorded_at)
+        || e.recorded_at < e.at_ms)) return;
+    const [delivery, start, audit, report] = events;
+    if (!Number.isSafeInteger(attempt.acceptedAt) || !Number.isSafeInteger(attempt.terminal.at)
+        || attempt.acceptedAt < 0 || delivery.at_ms < attempt.acceptedAt || delivery.at_ms !== attempt.deliveredAt
+        || delivery.recorded_at > start.at_ms || start.at_ms !== attempt.consumedAt
+        || start.recorded_at >= audit.at_ms || audit.at_ms !== report.at_ms || audit.recorded_at !== audit.at_ms
+        || report.at_ms > attempt.terminal.at || attempt.terminal.at > now || report.recorded_at > now) return;
+    try {
+        const ack = appliedEvidence(delivery, attempt);
+        const edge = appliedEvidence(start, attempt);
+        const failure = appliedEvidence(report, attempt);
+        const facts = JSON.parse(audit.payload_json);
+        if (ack?.kind !== 'delivered' || ack.source !== 'dispatch' || ack.outcome !== 'delivered'
+            || ack.messageId !== attempt.messageId || delivery.from_state !== 'accepted' || delivery.to_state !== 'delivered'
+            || edge?.kind !== 'turn_started' || edge.source !== 'fsm_edge' || edge.retro
+            || start.from_state !== 'delivered' || start.to_state !== 'generating'
+            || audit.kind !== 'worker_tool_report' || audit.source !== 'worker_tool' || audit.verdict !== 'recorded'
+            || facts.outcome !== 'failed' || facts.blockerCount !== 0 || facts.late
+            || failure?.kind !== 'worker_report' || failure.source !== 'worker_tool'
+            || failure.taskId !== task.id || failure.outcome !== 'failed') return;
+        // R17g stores a report until a later terminal edge. R17 commits directly
+        // from finalizing, without a saved report.
+        const saved = attempt.data.report;
+        if (saved) {
+            if (saved.eventId !== report.event_id || saved.at !== report.at_ms || saved.outcome !== 'failed'
+                || saved.generation !== attempt.generation || report.from_state !== report.to_state
+                || !['generating', 'suspended'].includes(report.from_state)) return;
+        } else if (report.from_state !== 'finalizing' || report.to_state !== 'failed'
+            || report.at_ms !== attempt.terminal.at || attempt.terminal.source !== 'worker_tool') return;
+    } catch { return; } // Malformed local evidence must not fence independent missions.
     return {
         attemptNo: attempt.attemptNo,
         hasNewArtifact: id => !!store.db.prepare(`
             SELECT 1 FROM session_artifacts WHERE artifact_id = ? AND mesh_id = ? AND mission_id = ?
-              AND task_id = ? AND created_at >= ?
-        `).get(id, task.meshId, task.missionId, task.id, attempt.acceptedAt),
+              AND task_id = ? AND session_id = ? AND producer_role = 'worker'
+              AND created_at = updated_at AND created_at > ? AND created_at < ?
+        `).get(id, task.meshId, task.missionId, task.id, attempt.sessionId, start.recorded_at, audit.at_ms),
     };
 }
 
@@ -149,7 +209,7 @@ export function reserveNextWork(store: MeshRuntimeStore, meshId: string, mission
                 task, terminalAt: attempt.terminal.at, reason: attempt.terminal.reason ?? '', maxRetries,
                 items: store.missionItems().listItems(meshId, row.mission, { states: ['open'] }),
                 spent: new Set(rows.map(r => r.edge)),
-                verifiedFailure: task.status === 'failed' ? verifyFailure(store, task, attempt) : undefined,
+                verifiedFailure: task.status === 'failed' ? verifyFailure(store, task, attempt, now) : undefined,
             });
             if (decision.kind !== 'discover' && decision.kind !== 'recommend') continue;
             if (count.n + decision.edges.length > MAX_IDLE_RESERVATIONS_PER_MESH) continue;

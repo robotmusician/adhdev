@@ -34,7 +34,8 @@ import {
 } from '../../src/mesh/mesh-idle-reminder.js';
 import { upsertMeshMission } from '../../src/mesh/mesh-missions.js';
 import { enqueueTask } from '../../src/mesh/mesh-work-queue.js';
-import { MAX_IDLE_RESERVATIONS_PER_MESH } from '../../src/mesh/mesh-next-work.js';
+import { MAX_IDLE_RESERVATIONS_PER_MESH, reserveNextWork } from '../../src/mesh/mesh-next-work.js';
+import { dispatchMessageId } from '../../src/mesh/mesh-queue-dispatch-evidence.js';
 import type { MeshWorkQueueEntry } from '../../src/mesh/mesh-work-queue-types.js';
 import { MeshRuntimeStore } from '../../src/mesh/mesh-runtime-store.js';
 import { __clearLocalRecordsForTests, readLocalRecordsByKind } from '../../src/mesh/mesh-local-records.js';
@@ -299,27 +300,124 @@ describe('mesh idle-active-mission reminder', () => {
             expect(await maybeInjectIdleActiveMissionReminder(meshId, coord.instance, undefined)).toBe(true);
         });
 
-        it('requires an actual first failed report and fresh linked artifact, then spends advice only once', async () => {
+        function failedExecution() {
             const m = makeMission('A');
+            const task = finish(m, 20, { status: 'failed', assignedSessionId: 'worker',
+                thinkingLevel: 'low', thinkingLevelSource: 'preset', maxRetries: 5 });
+            const attemptId = task.attemptId!;
+            const trace = randomUUID();
+            store().missionItems().insertItem({
+                meshId, missionId: m, id: randomUUID(), kind: 'evidence', state: 'open',
+                text: 'Technical failure: insufficient effort. New safe approach: inspect artifact ' + trace,
+                refs: [{ kind: 'task', value: task.id }, { kind: 'artifact', value: trace }],
+            });
+            const db = store().db;
+            db.prepare(`UPDATE turn_attempts SET delivered_at = 5, consumed_at = 10, message_id = ? WHERE attempt_id = ?`)
+                .run(dispatchMessageId(task), attemptId);
+            function apply(kind: string, source: string, at: number, from: string, to: string, body: object) {
+                const eventId = randomUUID();
+                const evidence = { eventId, kind, source, at, observedBy: 'local', sessionId: 'worker',
+                    attemptRef: { attemptId, generation: 0 }, ...body };
+                db.prepare(`INSERT INTO turn_events (event_id, mesh_id, attempt_id, generation, session_id,
+                    kind, source, verdict, from_state, to_state, payload_json, at_ms, recorded_at)
+                    VALUES (?, ?, ?, 0, 'worker', ?, ?, 'applied', ?, ?, ?, ?, ?)`)
+                    .run(eventId, meshId, attemptId, kind, source, from, to, JSON.stringify({ meshId, evidence }), at, at);
+                return eventId;
+            }
+            apply('delivered', 'dispatch', 5, 'accepted', 'delivered', { messageId: dispatchMessageId(task), outcome: 'delivered', via: 'local' });
+            apply('turn_started', 'fsm_edge', 10, 'delivered', 'generating', { retro: false });
+            store().turnStore().insertWorkerEvent({ eventId: randomUUID(), attemptId, sessionId: 'worker',
+                kind: 'worker_tool_report', dedupeKey: 'failed', atMs: 19, payload: { outcome: 'failed', blockerCount: 0 } });
+            const eventId = apply('worker_report', 'worker_tool', 19, 'generating', 'generating',
+                { taskId: task.id, outcome: 'failed', hasHandoffNotes: false });
+            db.prepare('UPDATE turn_attempts SET data_json=? WHERE attempt_id=?')
+                .run(JSON.stringify({ report: { eventId, generation: 0, outcome: 'failed', at: 19 } }), attemptId);
+            db.prepare(`INSERT INTO session_artifacts (artifact_id, session_id, mesh_id, mission_id, task_id, producer_role,
+                workspace_root, rel_path, kind, mime, title, size_bytes, sha256, created_at, updated_at)
+                VALUES (?, 'worker', ?, ?, ?, 'worker', '/', ?, 'text', 'text/plain', 'UNTRUSTED', 1, 'test', 15, 15)`)
+                .run(trace, meshId, m, task.id, trace);
+            return { task, m, trace, attemptId, db };
+        }
+
+        it('reserves only uniquely attributable evidence and persists the reservation across restart', () => {
+            const { task, m, trace, attemptId, db } = failedExecution();
+            const reserve = () => reserveNextWork(store(), meshId, [m], 'coord-1', 3, Date.now());
+            function reject(sql: string, id = attemptId) {
+                db.exec('SAVEPOINT bad_evidence');
+                expect(db.prepare(sql).run(id).changes, sql).toBeGreaterThan(0);
+                expect(reserve(), sql).toBeUndefined();
+                expect(db.prepare('SELECT 1 FROM mesh_idle_reservations WHERE mesh_id = ?').get(meshId)).toBeUndefined();
+                db.exec('ROLLBACK TO bad_evidence');
+                db.exec('RELEASE bad_evidence');
+            }
+            for (const change of ["session_id='other'", "mesh_id='other'", "mission_id='other'", "task_id='other'",
+                "producer_role='coordinator'", 'created_at=9, updated_at=9', 'created_at=10, updated_at=10',
+                'created_at=19, updated_at=19', 'created_at=21, updated_at=21', 'updated_at=16']) {
+                reject(`UPDATE session_artifacts SET ${change} WHERE artifact_id=?`, trace);
+            }
+            for (const kind of ['delivered', 'turn_started', 'worker_tool_report', 'worker_report']) {
+                const where = `WHERE attempt_id=? AND kind='${kind}'`;
+                reject(`DELETE FROM turn_events ${where}`);
+                for (const change of ["session_id='other'", 'generation=1', "mesh_id='other'", "verdict='rejected'",
+                    "payload_json='{'", 'at_ms=22']) reject(`UPDATE turn_events SET ${change} ${where}`);
+            }
+            for (const change of ['delivered_at=NULL', 'consumed_at=NULL', 'generation=1', 'reclaim_count=1', 'accepted_at=6',
+                "data_json=json_set(data_json,'$.report.generation',1)", "message_id='other'", 'terminal_at=18']) {
+                reject(`UPDATE turn_attempts SET ${change} WHERE attempt_id=?`);
+            }
+            reject(`UPDATE turn_events SET payload_json=json_set(payload_json,'$.evidence.retro',json('true'))
+                WHERE kind='turn_started' AND attempt_id=?`);
+            reject(`UPDATE turn_events SET payload_json=json_set(payload_json,'$.evidence.outcome','queued')
+                WHERE kind='delivered' AND attempt_id=?`);
+            reject(`UPDATE turn_events SET payload_json=json_set(payload_json,'$.evidence.attemptRef.generation',1)
+                WHERE kind='turn_started' AND attempt_id=?`);
+            reject(`UPDATE turn_events SET recorded_at=16 WHERE kind='turn_started' AND attempt_id=?`);
+            reject(`UPDATE turn_events SET payload_json=json_set(payload_json,'$.evidence.taskId','other')
+                WHERE kind='worker_report' AND attempt_id=?`);
+            store().updateQueueEntry({ ...task, assignedSessionId: 'other' });
+            expect(reserve()).toBeUndefined();
+            store().updateQueueEntry({ ...task, inputArtifactIds: [trace] });
+            expect(reserve()).toBeUndefined();
+            store().updateQueueEntry(task);
+            expect(reserve()?.message).toContain('medium effort');
+            MeshRuntimeStore.resetForTests();
+            expect(reserve()).toBeUndefined();
+        });
+
+        it('accepts an immediate finalizing report but rejects a coherent reclaimed generation', () => {
+            const { m, db, attemptId } = failedExecution();
+            const reserve = () => reserveNextWork(store(), meshId, [m], 'coord-1', 3, Date.now());
+            db.prepare(`UPDATE turn_attempts SET terminal_at=19, terminal_source='worker_tool', data_json='{}'
+                WHERE attempt_id=?`).run(attemptId);
+            db.prepare(`UPDATE turn_events SET from_state='finalizing', to_state='failed'
+                WHERE attempt_id=? AND kind='worker_report'`).run(attemptId);
+            db.exec('SAVEPOINT reclaimed');
+            db.prepare('UPDATE turn_attempts SET generation=1, reclaim_count=1 WHERE attempt_id=?').run(attemptId);
+            db.prepare(`UPDATE turn_events SET generation=1, payload_json=CASE WHEN kind='worker_tool_report'
+                THEN payload_json ELSE json_set(payload_json,'$.evidence.attemptRef.generation',1) END
+                WHERE attempt_id=?`).run(attemptId);
+            expect(reserve()).toBeUndefined();
+            db.exec('ROLLBACK TO reclaimed');
+            db.exec('RELEASE reclaimed');
+            expect(reserve()?.message).toContain('medium effort');
+        });
+
+        it('skips ambiguous reports without fencing another mission', () => {
+            const { m, attemptId } = failedExecution();
+            store().turnStore().insertWorkerEvent({ eventId: randomUUID(), attemptId, sessionId: 'worker',
+                kind: 'worker_tool_report', dedupeKey: 'blocked', atMs: 19, payload: { outcome: 'blocked' } });
+            const other = makeMission('B');
+            finish(other, 12);
+            addItem(other, 'independent');
+            expect(reserveNextWork(store(), meshId, [m, other], 'coord-1', 3, Date.now())?.message).toContain('independent');
+            expect(reserveNextWork(store(), meshId, [m], 'coord-1', 3, Date.now())).toBeUndefined();
+        });
+
+        it('requires an actual first failed report and fresh linked artifact, then spends advice only once', async () => {
+            const { task, trace } = failedExecution();
             const coord = makeCoordinator();
             const idle = () => maybeInjectIdleActiveMissionReminder(meshId, coord.instance, undefined);
-            const task = finish(m, 20, { status: 'failed', thinkingLevel: 'low', thinkingLevelSource: 'preset', maxRetries: 5 });
-            store().missionItems().insertItem({
-                meshId, missionId: m, id: 'assessment', kind: 'evidence', state: 'open',
-                text: 'Technical failure: insufficient effort. New safe approach: inspect artifact trace',
-                refs: [{ kind: 'task', value: task.id }, { kind: 'artifact', value: 'trace' }],
-            });
-            expect(await idle()).toBe(false);
-            store().db.prepare(`INSERT INTO turn_events (event_id, mesh_id, attempt_id, generation, session_id,
-                kind, source, verdict, payload_json, at_ms, recorded_at)
-                VALUES (?, ?, ?, 0, 'worker', 'worker_tool_report', 'worker_tool', 'recorded', '{"outcome":"failed"}', 20, 20)`)
-                .run(randomUUID(), meshId, task.attemptId);
-            expect(await idle()).toBe(false);
-            store().db.prepare(`INSERT INTO session_artifacts (artifact_id, session_id, mesh_id, mission_id, task_id,
-                workspace_root, rel_path, kind, mime, title, size_bytes, sha256, created_at, updated_at)
-                VALUES ('trace', 'worker', ?, ?, ?, '/', 'test', 'text', 'text/plain', 'UNTRUSTED', 1, 'test', 15, 15)`)
-                .run(meshId, m, task.id);
-            const report = store().db.prepare('UPDATE turn_events SET payload_json = ? WHERE attempt_id = ?');
+            const report = store().db.prepare("UPDATE turn_events SET payload_json = ? WHERE attempt_id = ? AND kind='worker_tool_report'");
             report.run('{"outcome":"failed","blockerCount":1}', task.attemptId);
             expect(await idle()).toBe(false);
             report.run('{"outcome":"blocked"}', task.attemptId);
@@ -333,6 +431,7 @@ describe('mesh idle-active-mission reminder', () => {
             store().updateQueueEntry(task);
             expect(await idle()).toBe(true);
             expect(coord.calls[0].payload.input.text).toContain('medium effort');
+            expect(coord.calls[0].payload.input.text).not.toContain(trace);
             expect(coord.calls[0].payload.input.text).not.toMatch(/UNTRUSTED|trace|high effort/);
             MeshRuntimeStore.resetForTests();
             store().updateQueueEntry({ ...task, thinkingLevel: 'medium' });
